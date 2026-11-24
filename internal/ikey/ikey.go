@@ -1,9 +1,9 @@
-// Package ikey định nghĩa key nội bộ của LSMStore: (userKey, sequence, kind).
+// Package ikey defines LSMStore's internal key: (userKey, sequence, kind).
 package ikey
 
 import "bytes"
 
-// Kind cho biết một entry là ghi giá trị hay là dấu xóa (tombstone).
+// Kind says whether an entry is a written value or a deletion marker (tombstone).
 type Kind uint8
 
 const (
@@ -11,9 +11,9 @@ const (
 	KindPut    Kind = 1
 )
 
-// Compare so sánh hai key nội bộ.
-// Thứ tự: userKey tăng dần; cùng userKey thì seq giảm dần (mới nhất đứng trước).
-// Trả -1 nếu a đứng trước b, 1 nếu a đứng sau b, 0 nếu bằng nhau.
+// Compare orders two internal keys.
+// Order: userKey ascending; for the same userKey, seq descending (newest first).
+// It returns -1 if a sorts before b, 1 if a sorts after b, and 0 if equal.
 func Compare(aUser []byte, aSeq uint64, bUser []byte, bSeq uint64) int {
 	if c := bytes.Compare(aUser, bUser); c != 0 {
 		return c

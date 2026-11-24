@@ -11,12 +11,12 @@ func TestCompare(t *testing.T) {
 		bSeq     uint64
 		expected int
 	}{
-		{"userKey nhỏ hơn đứng trước", "a", 1, "b", 1, -1},
-		{"cùng key, seq lớn hơn đứng trước", "a", 5, "a", 3, -1},
-		{"cùng key, seq nhỏ hơn đứng sau", "a", 3, "a", 5, 1},
-		{"giống hệt thì bằng nhau", "a", 3, "a", 3, 0},
-		{"key ngắn là tiền tố thì đứng trước", "a", 1, "ab", 1, -1},
-		{"key rỗng đứng trước key khác", "", 1, "a", 1, -1},
+		{"smaller userKey sorts first", "a", 1, "b", 1, -1},
+		{"same key, larger seq sorts first", "a", 5, "a", 3, -1},
+		{"same key, smaller seq sorts after", "a", 3, "a", 5, 1},
+		{"identical entries are equal", "a", 3, "a", 3, 0},
+		{"key that is a prefix sorts first", "a", 1, "ab", 1, -1},
+		{"empty key sorts before any other key", "", 1, "a", 1, -1},
 	}
 
 	for _, tt := range tests {
