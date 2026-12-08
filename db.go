@@ -1,29 +1,33 @@
 // Package lsmstore is an embedded key-value storage engine built on an
 // LSM-tree design.
 //
-// In this phase, every write goes to a write-ahead log (WAL) first and then to
-// an in-memory table (memtable). Opening a directory again replays the WAL to
-// rebuild the memtable.
+// Every write goes to a write-ahead log (WAL) first and then to an in-memory
+// table (memtable). When the memtable is full it is frozen, a new memtable and
+// WAL take over, and a background goroutine writes the frozen one to an
+// immutable on-disk table (SSTable). Opening a directory again turns whatever
+// is left in the WAL into a table the same way. Reads check the memtable, the
+// frozen memtable, then the tables from newest to oldest.
 package lsmstore
 
 import (
 	"bytes"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"lsmstore/internal/ikey"
 	"lsmstore/internal/memtable"
+	"lsmstore/internal/sstable"
 	"lsmstore/internal/wal"
 )
 
 const (
-	walFileName         = "wal.log"
 	defaultSyncInterval = 100 * time.Millisecond
+	defaultMemtableSize = 4 << 20
 )
 
 var (
@@ -55,20 +59,47 @@ type Options struct {
 	// SyncInterval is the fsync period for the SyncInterval policy.
 	// Zero means 100ms.
 	SyncInterval time.Duration
+	// MemtableSize is the approximate size at which the memtable is flushed to
+	// a table. Zero means 4MB.
+	MemtableSize int
 }
 
 // DB is an embedded key-value store. It is safe for concurrent use.
+//
+// Everything below is protected by mu. The flush goroutine releases mu while it
+// writes a table, so the slow disk work never blocks readers or writers.
 type DB struct {
-	mu      sync.RWMutex
-	mem     *memtable.Memtable
-	wal     *wal.Writer
-	lastSeq uint64 // sequence number of the most recent write
-	closed  bool
+	mu   sync.RWMutex
+	cond *sync.Cond // on mu: signals "imm changed" and "closed"
+	dir  string
+
+	walOpts  wal.Options
+	memLimit int
+
+	mem    *memtable.Memtable
+	wal    *wal.Writer
+	logNum uint64 // number of the WAL that mem is logged in
+
+	// imm is a full memtable waiting to be flushed. It is no longer written to.
+	// Its log is kept until its table is complete.
+	imm       *memtable.Memtable
+	immLogNum uint64
+
+	nextNum uint64            // the highest file number handed out so far
+	tables  []*sstable.Reader // newest first
+	lastSeq uint64            // sequence number of the most recent write
+
+	closed    bool
+	err       error // sticky: a background failure that stops all writes
+	flushDone sync.WaitGroup
 }
 
 // Open opens the database stored in dir, creating the directory if needed.
-// The WAL is replayed to rebuild the memtable; a damaged tail left by a crash
-// is cut off so that new writes are not hidden behind it.
+//
+// Whatever the previous run left in the WAL is written to a new table, so the
+// memtable starts out empty and new writes go to a fresh WAL. This also means
+// a damaged WAL tail needs no truncating: the log is replayed up to the damage,
+// flushed, and deleted, and nothing is ever appended behind the garbage.
 func Open(dir string, opts *Options) (*DB, error) {
 	var o Options
 	if opts != nil {
@@ -82,42 +113,129 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	walPath := filepath.Join(dir, walFileName)
-
-	// Rebuild the memtable from the WAL and find the highest sequence number.
-	mem := memtable.New()
-	var lastSeq uint64
-	validBytes, err := wal.Replay(walPath, func(e wal.Entry) error {
-		mem.Put(e.Seq, e.Kind, e.Key, e.Value) // Put copies, so the replay buffer is safe to reuse
-		if e.Seq > lastSeq {
-			lastSeq = e.Seq
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, fmt.Errorf("lsmstore: replay WAL: %w", err)
-	}
-
-	// Cut off any garbage after the last valid record BEFORE opening the
-	// writer. Otherwise new records would be appended behind the garbage, and
-	// the next replay would stop at the garbage and never reach them.
-	fi, err := os.Stat(walPath)
-	switch {
-	case err == nil:
-		if fi.Size() > validBytes {
-			if err := os.Truncate(walPath, validBytes); err != nil {
-				return nil, fmt.Errorf("lsmstore: truncate WAL: %w", err)
-			}
-		}
-	case !errors.Is(err, fs.ErrNotExist):
-		return nil, err
-	}
-
-	w, err := wal.Open(walPath, walOpts)
+	st, err := scanDir(dir)
 	if err != nil {
 		return nil, err
 	}
-	return &DB{mem: mem, wal: w, lastSeq: lastSeq}, nil
+
+	// A .tmp file is a table that was never finished. Its data is still in a log.
+	if err := removeFiles(dir, st.tmps...); err != nil {
+		return nil, err
+	}
+
+	// A log with a table of the same number was flushed completely; the crash
+	// came before the log could be deleted. It must not be replayed: that would
+	// flush it again and overwrite the table.
+	var pending []uint64
+	var done []string
+	for _, num := range st.logs {
+		if _, flushed := slices.BinarySearch(st.tables, num); flushed {
+			done = append(done, logName(num))
+		} else {
+			pending = append(pending, num)
+		}
+	}
+	if err := removeFiles(dir, done...); err != nil {
+		return nil, err
+	}
+
+	// Replay the remaining logs, oldest first, into one memtable.
+	mem, lastSeq, count, err := replayLogs(dir, pending)
+	if err != nil {
+		return nil, err
+	}
+	tableNums := st.tables
+	if count > 0 {
+		// The new table takes the number of the newest log it came from.
+		num := pending[len(pending)-1]
+		if err := writeSSTable(dir, num, mem); err != nil {
+			return nil, fmt.Errorf("lsmstore: flush recovered WAL: %w", err)
+		}
+		tableNums = append(slices.Clone(tableNums), num)
+		slices.Sort(tableNums)
+	}
+	// The table is complete and synced (or there was nothing to save), so the
+	// logs are no longer needed. If we crash before this, Open repeats it.
+	var replayed []string
+	for _, num := range pending {
+		replayed = append(replayed, logName(num))
+	}
+	if err := removeFiles(dir, replayed...); err != nil {
+		return nil, err
+	}
+
+	// Open every table, newest first. The sequence number must continue after
+	// everything on disk, including data that is no longer in any WAL.
+	tables := make([]*sstable.Reader, 0, len(tableNums))
+	for i := len(tableNums) - 1; i >= 0; i-- {
+		r, err := sstable.Open(filepath.Join(dir, tableName(tableNums[i])))
+		if err != nil {
+			closeReaders(tables)
+			return nil, err
+		}
+		tables = append(tables, r)
+		lastSeq = max(lastSeq, r.MaxSeq())
+	}
+
+	// New writes go to a new log, numbered after every existing file.
+	w, err := wal.Open(filepath.Join(dir, logName(st.maxNum+1)), walOpts)
+	if err != nil {
+		closeReaders(tables)
+		return nil, err
+	}
+	db := &DB{
+		dir:      dir,
+		walOpts:  walOpts,
+		memLimit: o.MemtableSize,
+		mem:      memtable.New(),
+		wal:      w,
+		logNum:   st.maxNum + 1,
+		nextNum:  st.maxNum + 1,
+		tables:   tables,
+		lastSeq:  lastSeq,
+	}
+	if db.memLimit <= 0 {
+		db.memLimit = defaultMemtableSize
+	}
+	db.cond = sync.NewCond(&db.mu)
+	db.flushDone.Add(1)
+	go db.flushLoop()
+	return db, nil
+}
+
+// replayLogs replays the numbered logs in order into a new memtable. It returns
+// the highest sequence number seen and how many entries were replayed. A damaged
+// tail ends the replay of that log silently: it is an unfinished record.
+func replayLogs(dir string, nums []uint64) (mem *memtable.Memtable, lastSeq uint64, count int, err error) {
+	mem = memtable.New()
+	for _, num := range nums {
+		_, err := wal.Replay(filepath.Join(dir, logName(num)), func(e wal.Entry) error {
+			mem.Put(e.Seq, e.Kind, e.Key, e.Value) // Put copies, so the replay buffer is safe to reuse
+			lastSeq = max(lastSeq, e.Seq)
+			count++
+			return nil
+		})
+		if err != nil {
+			return nil, 0, 0, fmt.Errorf("lsmstore: replay %s: %w", logName(num), err)
+		}
+	}
+	return mem, lastSeq, count, nil
+}
+
+// removeFiles deletes the named files in dir. A file that is already gone is fine.
+func removeFiles(dir string, names ...string) error {
+	for _, name := range names {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func closeReaders(rs []*sstable.Reader) {
+	for _, r := range rs {
+		r.Close()
+	}
 }
 
 // walOptions maps the public Options to the WAL's options.
@@ -154,8 +272,20 @@ func (db *DB) write(kind ikey.Kind, key, value []byte) error {
 	if db.closed {
 		return ErrClosed
 	}
+	if db.err != nil {
+		return db.err
+	}
 	if len(key) == 0 {
 		return ErrEmptyKey
+	}
+
+	// Rotate before the write rather than after it, so a single value bigger
+	// than the limit still goes into an (empty) memtable and the next write
+	// moves it out.
+	if db.mem.ApproximateSize() >= db.memLimit {
+		if err := db.rotate(); err != nil {
+			return err
+		}
 	}
 
 	seq := db.lastSeq + 1
@@ -168,6 +298,87 @@ func (db *DB) write(kind ikey.Kind, key, value []byte) error {
 	db.lastSeq = seq
 	db.mem.Put(seq, kind, key, value)
 	return nil
+}
+
+// rotate freezes the full memtable and starts a new memtable and WAL. The
+// caller holds db.mu.
+func (db *DB) rotate() error {
+	// Only one memtable may wait for its flush. If the disk is slower than the
+	// writers, they wait here instead of filling memory. Wait releases db.mu, so
+	// the flush goroutine can finish.
+	for db.imm != nil && !db.closed && db.err == nil {
+		db.cond.Wait()
+	}
+	if db.closed {
+		return ErrClosed
+	}
+	if db.err != nil {
+		return db.err
+	}
+
+	// Open the new log first: if that fails, nothing has changed.
+	newNum := db.nextNum + 1
+	w, err := wal.Open(filepath.Join(db.dir, logName(newNum)), db.walOpts)
+	if err != nil {
+		return err
+	}
+	// Closing syncs the old log. If that fails we cannot tell what reached the
+	// disk, so stop accepting writes.
+	if err := db.wal.Close(); err != nil {
+		w.Close()
+		db.err = fmt.Errorf("lsmstore: close WAL: %w", err)
+		return db.err
+	}
+
+	db.imm, db.immLogNum = db.mem, db.logNum
+	db.mem = memtable.New()
+	db.wal, db.logNum, db.nextNum = w, newNum, newNum
+	db.cond.Broadcast() // wake the flush goroutine
+	return nil
+}
+
+// flushLoop writes frozen memtables to tables until the DB is closed. It runs
+// as one goroutine and holds db.mu whenever it is not doing disk I/O.
+func (db *DB) flushLoop() {
+	defer db.flushDone.Done()
+	db.mu.Lock()
+	defer db.mu.Unlock()
+
+	for {
+		for db.imm == nil && !db.closed {
+			db.cond.Wait()
+		}
+		if db.imm == nil {
+			return // closed, and nothing is left to flush
+		}
+		imm, num := db.imm, db.immLogNum
+
+		// The slow part runs without the lock. imm is frozen, so reading it is safe.
+		db.mu.Unlock()
+		err := writeSSTable(db.dir, num, imm)
+		var r *sstable.Reader
+		if err == nil {
+			r, err = sstable.Open(filepath.Join(db.dir, tableName(num)))
+		}
+		db.mu.Lock()
+
+		if err != nil {
+			// Keep imm so reads still see its data, and keep its log so a restart
+			// can recover it. Writes now fail instead of piling up in memory.
+			db.err = fmt.Errorf("lsmstore: flush: %w", err)
+			db.cond.Broadcast()
+			return
+		}
+
+		// One critical section: a reader sees the data in imm or in the table,
+		// never in neither.
+		db.tables = append([]*sstable.Reader{r}, db.tables...)
+		db.imm = nil
+		// The table is synced, so the log is no longer needed. If the delete
+		// fails the log is harmless: Open sees the table and drops it.
+		_ = removeFiles(db.dir, logName(num))
+		db.cond.Broadcast() // a writer may be waiting for imm to become free
+	}
 }
 
 // Get returns a copy of the value stored under key, or ErrNotFound if the key
@@ -183,21 +394,63 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 		return nil, ErrEmptyKey
 	}
 
-	value, kind, ok := db.mem.Get(key, db.lastSeq)
-	if !ok || kind == ikey.KindDelete {
-		return nil, ErrNotFound
+	// Search from newest to oldest: the memtable, the frozen memtable, then the
+	// tables. The first entry found for the key decides the answer, even when it
+	// is a tombstone: older data may hold a value that the tombstone deleted.
+	for _, m := range []*memtable.Memtable{db.mem, db.imm} {
+		if m == nil {
+			continue
+		}
+		if value, kind, ok := m.Get(key, db.lastSeq); ok {
+			if kind == ikey.KindDelete {
+				return nil, ErrNotFound
+			}
+			// The memtable owns this slice; hand the caller their own copy.
+			return bytes.Clone(value), nil
+		}
 	}
-	// The memtable owns this slice; hand the caller their own copy.
-	return bytes.Clone(value), nil
+	for _, t := range db.tables {
+		value, kind, ok, err := t.Get(key, db.lastSeq)
+		if err != nil {
+			// Do not turn damaged data into "not found".
+			return nil, fmt.Errorf("lsmstore: read table: %w", err)
+		}
+		if !ok {
+			continue
+		}
+		if kind == ikey.KindDelete {
+			return nil, ErrNotFound
+		}
+		return value, nil // the table already returned a private copy
+	}
+	return nil, ErrNotFound
 }
 
-// Close flushes and closes the database. Calling it again returns nil.
+// Close finishes any flush in progress, then closes the database. Writes that
+// are waiting for a flush fail with ErrClosed. Calling Close again returns nil.
 func (db *DB) Close() error {
 	db.mu.Lock()
-	defer db.mu.Unlock()
 	if db.closed {
+		db.mu.Unlock()
 		return nil
 	}
 	db.closed = true
-	return db.wal.Close()
+	db.cond.Broadcast() // wake the flush goroutine and any waiting writer
+	db.mu.Unlock()
+
+	// Wait without holding the lock: the flush goroutine needs it to finish.
+	db.flushDone.Wait()
+
+	db.mu.Lock()
+	defer db.mu.Unlock()
+	err := db.wal.Close()
+	for _, t := range db.tables {
+		if cerr := t.Close(); err == nil {
+			err = cerr
+		}
+	}
+	if err == nil {
+		err = db.err // report a background failure that was never seen
+	}
+	return err
 }

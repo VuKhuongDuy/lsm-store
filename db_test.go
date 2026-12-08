@@ -202,7 +202,7 @@ func TestTornTailThenWriteSurvives(t *testing.T) {
 	}
 
 	// Simulate a crash in the middle of the last record: chop 3 bytes.
-	walPath := filepath.Join(dir, "wal.log")
+	walPath := filepath.Join(dir, logName(1))
 	fi, err := os.Stat(walPath)
 	if err != nil {
 		t.Fatal(err)
@@ -218,9 +218,9 @@ func TestTornTailThenWriteSurvives(t *testing.T) {
 	}
 	mustNotFound(t, db, "k9")
 
-	// A write after recovery must survive another reopen. This fails if the
-	// garbage tail was not cut off before appending: the new record would sit
-	// behind the garbage and the next replay would never reach it.
+	// A write after recovery must survive another reopen. This fails if new
+	// records are appended behind the garbage tail, where the next replay would
+	// never reach them.
 	mustPut(t, db, "fresh", "yes")
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
