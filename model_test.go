@@ -140,7 +140,7 @@ func TestCrashAtEveryWALOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	data, err := os.ReadFile(filepath.Join(srcDir, walFileName))
+	data, err := os.ReadFile(filepath.Join(srcDir, logName(1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,19 +158,19 @@ func TestCrashAtEveryWALOffset(t *testing.T) {
 		return m
 	}
 
-	// One scratch directory is reused: each iteration overwrites its WAL.
-	dir := t.TempDir()
-	walPath := filepath.Join(dir, walFileName)
-
 	for n := 0; n <= len(data); n++ {
 		ctx := fmt.Sprintf("crash at WAL offset %d/%d", n, len(data))
 
+		// A fresh directory each time: recovery leaves tables and new logs
+		// behind, which must not leak into the next iteration.
+		dir := t.TempDir()
+		walPath := filepath.Join(dir, logName(1))
 		if err := os.WriteFile(walPath, data[:n], 0o644); err != nil {
 			t.Fatal(err)
 		}
 
 		// How many whole records fit in the first n bytes? Count them with
-		// Replay on this very copy, before Open gets a chance to truncate it.
+		// Replay on this very copy, before Open gets a chance to delete it.
 		k := 0
 		if _, err := wal.Replay(walPath, func(wal.Entry) error { k++; return nil }); err != nil {
 			t.Fatalf("%s: Replay: %v", ctx, err)
