@@ -11,7 +11,8 @@ import (
 	"lsmstore/internal/sstable"
 )
 
-// listFiles returns the names of everything in dir, sorted.
+// listFiles returns the names of the data files in dir, sorted. LOCK and
+// MANIFEST are left out: every database directory has them.
 func listFiles(t *testing.T, dir string) []string {
 	t.Helper()
 	entries, err := os.ReadDir(dir) // already sorted by name
@@ -20,6 +21,9 @@ func listFiles(t *testing.T, dir string) []string {
 	}
 	names := []string{}
 	for _, e := range entries {
+		if e.Name() == "LOCK" || e.Name() == "MANIFEST" {
+			continue
+		}
 		names = append(names, e.Name())
 	}
 	return names

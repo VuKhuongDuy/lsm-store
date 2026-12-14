@@ -37,6 +37,9 @@ var (
 	ErrEmptyKey = errors.New("lsmstore: empty key")
 	// ErrClosed is returned when the DB is used after Close.
 	ErrClosed = errors.New("lsmstore: database is closed")
+	// ErrLocked is returned by Open when the directory is already open, by this
+	// process or another one.
+	ErrLocked = errors.New("lsmstore: directory is in use")
 )
 
 // SyncPolicy controls when written data is fsynced to disk.
@@ -73,6 +76,7 @@ type DB struct {
 	cond *sync.Cond // on mu: signals "imm changed" and "closed"
 	dir  string
 
+	lock     *os.File // holds the directory lock until Close
 	walOpts  wal.Options
 	memLimit int
 
@@ -113,6 +117,19 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
+	// Lock before looking at any file: recovery deletes files, which must never
+	// happen to a directory that someone else is using.
+	lock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			lock.Close()
+		}
+	}()
+
 	st, err := scanDir(dir)
 	if err != nil {
 		return nil, err
@@ -185,6 +202,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 	}
 	db := &DB{
 		dir:      dir,
+		lock:     lock,
 		walOpts:  walOpts,
 		memLimit: o.MemtableSize,
 		mem:      memtable.New(),
@@ -200,6 +218,7 @@ func Open(dir string, opts *Options) (*DB, error) {
 	db.cond = sync.NewCond(&db.mu)
 	db.flushDone.Add(1)
 	go db.flushLoop()
+	opened = true // the DB owns the lock now
 	return db, nil
 }
 
@@ -448,6 +467,10 @@ func (db *DB) Close() error {
 		if cerr := t.Close(); err == nil {
 			err = cerr
 		}
+	}
+	// Last, so that nobody else can open the directory while files are in use.
+	if cerr := db.lock.Close(); err == nil {
+		err = cerr
 	}
 	if err == nil {
 		err = db.err // report a background failure that was never seen
