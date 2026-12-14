@@ -16,6 +16,11 @@ import (
 // and recovery, not power-failure durability, and Close still syncs the WAL.
 var fastOpts = &Options{SyncPolicy: SyncInterval}
 
+// flushingOpts also shrinks the memtable so that the random workload below
+// rotates and flushes constantly: values are up to 64 bytes and an entry costs
+// about 80, so 16KB fills after roughly 200 writes.
+var flushingOpts = &Options{SyncPolicy: SyncInterval, MemtableSize: 16 << 10}
+
 // checkAgainstModel asserts that db holds exactly the entries of model, over
 // the given key space. Keys missing from model must be reported as not found.
 func checkAgainstModel(t *testing.T, db *DB, model map[string][]byte, keys []string, ctx string) {
@@ -54,7 +59,7 @@ func TestModelRandomOps(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	db, err := Open(dir, fastOpts)
+	db, err := Open(dir, flushingOpts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +97,7 @@ func TestModelRandomOps(t *testing.T) {
 			if err := db.Close(); err != nil {
 				t.Fatalf("%s: Close: %v", ctx, err)
 			}
-			if db, err = Open(dir, fastOpts); err != nil {
+			if db, err = Open(dir, flushingOpts); err != nil {
 				t.Fatalf("%s: reopen: %v", ctx, err)
 			}
 			checkAgainstModel(t, db, model, keys, ctx+" after reopen")
@@ -100,6 +105,11 @@ func TestModelRandomOps(t *testing.T) {
 	}
 
 	checkAgainstModel(t, db, model, keys, "end of run")
+
+	// Without this the test could pass without ever reading from a table.
+	if n := tableCount(db); n < 20 {
+		t.Fatalf("only %d tables after %d operations; the run did not exercise flushing", n, numOps)
+	}
 }
 
 // crashOp is one logged operation, used to rebuild the expected state.
