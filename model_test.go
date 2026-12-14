@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"lsmstore/internal/wal"
@@ -101,6 +102,10 @@ func TestModelRandomOps(t *testing.T) {
 				t.Fatalf("%s: reopen: %v", ctx, err)
 			}
 			checkAgainstModel(t, db, model, keys, ctx+" after reopen")
+			// Recovery leaves exactly the listed tables behind.
+			if listed, onDisk := manifestTables(t, dir), tablesOnDisk(t, dir); !slices.Equal(listed, onDisk) {
+				t.Fatalf("%s: manifest lists %v, the directory holds %v", ctx, listed, onDisk)
+			}
 		}
 	}
 

@@ -4,11 +4,15 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
+	"lsmstore/internal/ikey"
 	"lsmstore/internal/manifest"
+	"lsmstore/internal/memtable"
+	"lsmstore/internal/wal"
 )
 
 // writeManifestState creates a manifest describing st.
@@ -231,4 +235,222 @@ func TestManifestAppendFailureKeepsData(t *testing.T) {
 
 	db = mustOpen(t, dir, flushOpts(1<<10))
 	checkModel(t, db, acked, keys, "after reopen")
+}
+
+// put and del build the entries of hand-made logs and tables.
+func put(seq uint64, key, value string) wal.Entry {
+	return wal.Entry{Seq: seq, Kind: ikey.KindPut, Key: []byte(key), Value: []byte(value)}
+}
+
+func del(seq uint64, key string) wal.Entry {
+	return wal.Entry{Seq: seq, Kind: ikey.KindDelete, Key: []byte(key)}
+}
+
+func writeLogEntries(t *testing.T, path string, entries ...wal.Entry) {
+	t.Helper()
+	w, err := wal.Open(path, wal.Options{SyncAlways: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if err := w.Append(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeTableEntries(t *testing.T, dir string, num uint64, entries ...wal.Entry) {
+	t.Helper()
+	mem := memtable.New()
+	for _, e := range entries {
+		mem.Put(e.Seq, e.Kind, e.Key, e.Value)
+	}
+	if err := writeSSTable(dir, num, mem); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// restoreDir creates a directory holding exactly the given files.
+func restoreDir(t *testing.T, files map[string]string) string {
+	t.Helper()
+	dir := t.TempDir()
+	for name, content := range files {
+		writeFile(t, filepath.Join(dir, name), []byte(content))
+	}
+	return dir
+}
+
+// recoveryDir is a directory left by a crash, with every kind of file recovery
+// has to deal with. The expected contents are recoveryModel.
+func recoveryDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeManifestState(t, dir, manifest.State{Tables: level0(2), LogNum: 3, LastSeq: 3})
+	writeTableEntries(t, dir, 2, put(1, "a", "a1"), put(2, "b", "b1"), put(3, "c", "c1"))
+	writeLogEntries(t, filepath.Join(dir, logName(3)), put(4, "a", "a2"), del(5, "b"))
+	writeLogEntries(t, filepath.Join(dir, logName(4)), put(6, "d", "d1"), put(7, "a", "a3"))
+	// Obsolete already: a replaced table and its log, both holding a key that
+	// was deleted long ago, and an unfinished table.
+	writeTableEntries(t, dir, 1, put(1, "zombie", "from-old-table"))
+	writeLogEntries(t, filepath.Join(dir, logName(1)), put(1, "zombie", "from-old-log"))
+	writeFile(t, filepath.Join(dir, "000007.sst.tmp"), []byte("half-written"))
+	return dir
+}
+
+var (
+	recoveryModel = map[string]string{"a": "a3", "c": "c1", "d": "d1"}
+	recoveryKeys  = []string{"a", "b", "c", "d", "zombie", "fresh"}
+)
+
+// checkRecovers opens dir and checks the data, the files left, and that the
+// database still works across one more restart.
+func checkRecovers(t *testing.T, dir, ctx string) {
+	t.Helper()
+	db, err := Open(dir, fastOpts)
+	if err != nil {
+		t.Fatalf("%s: Open: %v", ctx, err)
+	}
+	checkModel(t, db, recoveryModel, recoveryKeys, ctx)
+	if db.lastSeq != 7 {
+		t.Fatalf("%s: lastSeq = %d, want 7", ctx, db.lastSeq)
+	}
+	if listed, onDisk := manifestTables(t, dir), tablesOnDisk(t, dir); !slices.Equal(listed, onDisk) {
+		t.Fatalf("%s: manifest lists %v, the directory holds %v", ctx, listed, onDisk)
+	}
+	mustPut(t, db, "fresh", "yes")
+	mustClose(t, db)
+
+	db = mustOpen(t, dir, fastOpts)
+	want := maps.Clone(recoveryModel)
+	want["fresh"] = "yes"
+	checkModel(t, db, want, recoveryKeys, ctx+", after another restart")
+	mustClose(t, db)
+}
+
+// Recovery can itself be interrupted. This rebuilds the directory as it is at
+// each point of Open and recovers again from there.
+func TestCrashAtEveryRecoveryStep(t *testing.T) {
+	before := snapshotDir(t, recoveryDir(t))
+
+	// Run recovery once to learn what it produces.
+	done := restoreDir(t, before)
+	db := mustOpen(t, done, fastOpts)
+	mustClose(t, db)
+	after := snapshotDir(t, done)
+
+	table, manifestFile := tableName(4), manifest.FileName
+	if after[table] == "" || after[manifestFile] == before[manifestFile] {
+		t.Fatalf("setup: recovery was expected to write %s and a new manifest", table)
+	}
+
+	// Stages before the new manifest is in place.
+	early := map[string]map[string]string{
+		"nothing done":           {},
+		"table half written":     {"000004.sst.tmp": after[table][:len(after[table])/2]},
+		"table not yet recorded": {table: after[table]},
+		"manifest half written":  {table: after[table], manifestFile + ".tmp": after[manifestFile][:5]},
+	}
+	for name, extra := range early {
+		files := maps.Clone(before)
+		maps.Copy(files, extra)
+		checkRecovers(t, restoreDir(t, files), name)
+	}
+
+	// After it, the obsolete files are deleted. Deletions are not synced one by
+	// one, so after a power failure any subset of them may still be there.
+	recorded := maps.Clone(before)
+	recorded[table], recorded[manifestFile] = after[table], after[manifestFile]
+	var obsolete []string
+	for name := range before {
+		if _, kept := after[name]; !kept {
+			obsolete = append(obsolete, name)
+		}
+	}
+	slices.Sort(obsolete)
+	if len(obsolete) != 5 {
+		t.Fatalf("setup: obsolete files = %q, want 5 of them", obsolete)
+	}
+	for mask := 0; mask < 1<<len(obsolete); mask++ {
+		files := maps.Clone(recorded)
+		var deleted []string
+		for i, name := range obsolete {
+			if mask&(1<<i) != 0 {
+				delete(files, name)
+				deleted = append(deleted, name)
+			}
+		}
+		checkRecovers(t, restoreDir(t, files), fmt.Sprintf("recorded, deleted %q", deleted))
+	}
+}
+
+// A directory without a manifest (written by Phase 2) may crash in the middle of
+// its first recovery too: the new table exists, the manifest does not.
+func TestCrashDuringAdoption(t *testing.T) {
+	dir := t.TempDir()
+	writeTableEntries(t, dir, 2, put(1, "a", "a1"), put(2, "b", "b1"), put(3, "c", "c1"))
+	writeLogEntries(t, filepath.Join(dir, logName(3)), put(4, "a", "a2"), del(5, "b"))
+	writeLogEntries(t, filepath.Join(dir, logName(4)), put(6, "d", "d1"), put(7, "a", "a3"))
+	writeTableEntries(t, dir, 4, put(4, "a", "a2"), del(5, "b"), put(6, "d", "d1"), put(7, "a", "a3"))
+
+	checkRecovers(t, dir, "table written, no manifest yet")
+}
+
+// The background flush records its table with one appended record. A crash can
+// leave any part of it.
+func TestCrashWhileRecordingAFlush(t *testing.T) {
+	dir := t.TempDir()
+	writeTableEntries(t, dir, 2, put(1, "a", "a1"), put(2, "b", "b1"), put(3, "c", "c1"))
+	writeLogEntries(t, filepath.Join(dir, logName(3)), put(4, "a", "a2"), del(5, "b"))
+	writeTableEntries(t, dir, 3, put(4, "a", "a2"), del(5, "b"))
+	writeLogEntries(t, filepath.Join(dir, logName(4)), put(6, "d", "d1"), put(7, "a", "a3"))
+
+	w, err := manifest.Create(dir, manifest.State{Tables: level0(2), LogNum: 3, LastSeq: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := len(snapshotDir(t, dir)[manifest.FileName])
+	if err := w.Append(manifest.Edit{Add: level0(3), LogNum: 4, LastSeq: 5}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	files := snapshotDir(t, dir)
+	full := files[manifest.FileName]
+
+	// From nothing of the record to all of it, the log of table 3 still there.
+	for n := start; n <= len(full); n++ {
+		files[manifest.FileName] = full[:n]
+		checkRecovers(t, restoreDir(t, files), fmt.Sprintf("%d of %d bytes", n-start, len(full)-start))
+	}
+}
+
+// Nothing may be deleted until the new manifest is safely written.
+func TestFailedManifestWriteDeletesNothing(t *testing.T) {
+	dir := recoveryDir(t)
+	before := snapshotDir(t, dir)
+	// A directory where the temporary manifest goes makes Create fail.
+	blocker := filepath.Join(dir, manifest.FileName+".tmp")
+	if err := os.Mkdir(blocker, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if db, err := Open(dir, nil); err == nil {
+		db.Close()
+		t.Fatal("Open succeeded although the manifest could not be written")
+	}
+	for name, content := range before {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || string(got) != content {
+			t.Fatalf("%s was deleted or changed by the failed Open: %v", name, err)
+		}
+	}
+
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	checkRecovers(t, dir, "after removing the obstacle")
 }
