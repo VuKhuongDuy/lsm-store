@@ -7,10 +7,14 @@
 // immutable on-disk table (SSTable). Opening a directory again turns whatever
 // is left in the WAL into a table the same way. Reads check the memtable, the
 // frozen memtable, then the tables from newest to oldest.
+//
+// The MANIFEST records which tables are part of the database. A file is only
+// deleted after the MANIFEST no longer needs it.
 package lsmstore
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +24,7 @@ import (
 	"time"
 
 	"lsmstore/internal/ikey"
+	"lsmstore/internal/manifest"
 	"lsmstore/internal/memtable"
 	"lsmstore/internal/sstable"
 	"lsmstore/internal/wal"
@@ -76,7 +81,8 @@ type DB struct {
 	cond *sync.Cond // on mu: signals "imm changed" and "closed"
 	dir  string
 
-	lock     *os.File // holds the directory lock until Close
+	lock     *os.File         // holds the directory lock until Close
+	manifest *manifest.Writer // used only by the flush goroutine once Open returns
 	walOpts  wal.Options
 	memLimit int
 
@@ -98,12 +104,17 @@ type DB struct {
 	flushDone sync.WaitGroup
 }
 
-// Open opens the database stored in dir, creating the directory if needed.
+// Open opens the database stored in dir, creating the directory if needed. It
+// returns ErrLocked if the directory is already open.
 //
 // Whatever the previous run left in the WAL is written to a new table, so the
 // memtable starts out empty and new writes go to a fresh WAL. This also means
 // a damaged WAL tail needs no truncating: the log is replayed up to the damage,
 // flushed, and deleted, and nothing is ever appended behind the garbage.
+//
+// Recovery is ordered so that a failure or a crash at any point loses nothing:
+// first everything is read and checked, then the result is recorded in a new
+// MANIFEST, and only then are files deleted.
 func Open(dir string, opts *Options) (*DB, error) {
 	var o Options
 	if opts != nil {
@@ -123,92 +134,109 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	opened := false
+	var (
+		opened bool
+		tables []*sstable.Reader // newest first
+		mw     *manifest.Writer
+	)
 	defer func() {
 		if !opened {
+			closeReaders(tables)
+			if mw != nil {
+				mw.Close()
+			}
 			lock.Close()
 		}
 	}()
 
+	state, exists, err := manifest.Load(dir)
+	if err != nil {
+		return nil, err
+	}
 	st, err := scanDir(dir)
 	if err != nil {
 		return nil, err
 	}
+	live, pending := planRecovery(state, exists, st)
 
-	// A .tmp file is a table that was never finished. Its data is still in a log.
-	if err := removeFiles(dir, st.tmps...); err != nil {
-		return nil, err
-	}
-
-	// A log with a table of the same number was flushed completely; the crash
-	// came before the log could be deleted. It must not be replayed: that would
-	// flush it again and overwrite the table.
-	var pending []uint64
-	var done []string
-	for _, num := range st.logs {
-		if _, flushed := slices.BinarySearch(st.tables, num); flushed {
-			done = append(done, logName(num))
-		} else {
-			pending = append(pending, num)
-		}
-	}
-	if err := removeFiles(dir, done...); err != nil {
-		return nil, err
-	}
-
-	// Replay the remaining logs, oldest first, into one memtable.
-	mem, lastSeq, count, err := replayLogs(dir, pending)
-	if err != nil {
-		return nil, err
-	}
-	tableNums := st.tables
-	if count > 0 {
-		// The new table takes the number of the newest log it came from.
-		num := pending[len(pending)-1]
-		if err := writeSSTable(dir, num, mem); err != nil {
-			return nil, fmt.Errorf("lsmstore: flush recovered WAL: %w", err)
-		}
-		tableNums = append(slices.Clone(tableNums), num)
-		slices.Sort(tableNums)
-	}
-	// The table is complete and synced (or there was nothing to save), so the
-	// logs are no longer needed. If we crash before this, Open repeats it.
-	var replayed []string
-	for _, num := range pending {
-		replayed = append(replayed, logName(num))
-	}
-	if err := removeFiles(dir, replayed...); err != nil {
-		return nil, err
-	}
-
-	// Open every table, newest first. The sequence number must continue after
-	// everything on disk, including data that is no longer in any WAL.
-	tables := make([]*sstable.Reader, 0, len(tableNums))
-	for i := len(tableNums) - 1; i >= 0; i-- {
-		r, err := sstable.Open(filepath.Join(dir, tableName(tableNums[i])))
+	// Open every live table before changing anything. A missing or damaged one
+	// is data loss that must be reported, with all files left for inspection.
+	// The sequence number must continue after everything on disk, including
+	// data that is no longer in any WAL.
+	lastSeq := state.LastSeq
+	for i := len(live) - 1; i >= 0; i-- {
+		r, err := sstable.Open(filepath.Join(dir, tableName(live[i].Num)))
 		if err != nil {
-			closeReaders(tables)
 			return nil, err
 		}
 		tables = append(tables, r)
 		lastSeq = max(lastSeq, r.MaxSeq())
 	}
 
-	// New writes go to a new log, numbered after every existing file.
-	w, err := wal.Open(filepath.Join(dir, logName(st.maxNum+1)), walOpts)
+	// Replay the remaining logs, oldest first, into one memtable.
+	mem, walSeq, count, err := replayLogs(dir, pending)
 	if err != nil {
-		closeReaders(tables)
+		return nil, err
+	}
+	lastSeq = max(lastSeq, walSeq)
+	if count > 0 {
+		// The new table takes the number of the newest log it came from.
+		num := pending[len(pending)-1]
+		if err := writeSSTable(dir, num, mem); err != nil {
+			return nil, fmt.Errorf("lsmstore: flush recovered WAL: %w", err)
+		}
+		r, err := sstable.Open(filepath.Join(dir, tableName(num)))
+		if err != nil {
+			return nil, err
+		}
+		// Keep live ascending and tables descending by number.
+		i, _ := slices.BinarySearchFunc(live, num, func(t manifest.Table, num uint64) int {
+			return cmp.Compare(t.Num, num)
+		})
+		tables = slices.Insert(tables, len(live)-i, r)
+		live = slices.Insert(live, i, manifest.Table{Num: num})
+	}
+
+	// The new log is numbered after every existing file, and never below LogNum:
+	// that would mark it as already flushed.
+	logNum := max(st.maxNum+1, state.LogNum)
+
+	// Record the result. From here on the old logs are not needed.
+	mw, err = manifest.Create(dir, manifest.State{Tables: live, LogNum: logNum, LastSeq: lastSeq})
+	if err != nil {
+		return nil, fmt.Errorf("lsmstore: write manifest: %w", err)
+	}
+
+	// Only now delete: unfinished tables, every old log (flushed earlier or just
+	// now), and tables that the manifest does not list.
+	obsolete := slices.Clone(st.tmps)
+	for _, num := range st.logs {
+		obsolete = append(obsolete, logName(num))
+	}
+	for _, num := range st.tables {
+		if !slices.ContainsFunc(live, func(t manifest.Table) bool { return t.Num == num }) {
+			obsolete = append(obsolete, tableName(num))
+		}
+	}
+	if err := removeFiles(dir, obsolete...); err != nil {
+		return nil, err
+	}
+
+	// New writes go to a new log.
+	w, err := wal.Open(filepath.Join(dir, logName(logNum)), walOpts)
+	if err != nil {
 		return nil, err
 	}
 	db := &DB{
 		dir:      dir,
 		lock:     lock,
+		manifest: mw,
 		walOpts:  walOpts,
 		memLimit: o.MemtableSize,
 		mem:      memtable.New(),
 		wal:      w,
-		logNum:   st.maxNum + 1,
-		nextNum:  st.maxNum + 1,
+		logNum:   logNum,
+		nextNum:  logNum,
 		tables:   tables,
 		lastSeq:  lastSeq,
 	}
@@ -218,8 +246,32 @@ func Open(dir string, opts *Options) (*DB, error) {
 	db.cond = sync.NewCond(&db.mu)
 	db.flushDone.Add(1)
 	go db.flushLoop()
-	opened = true // the DB owns the lock now
+	opened = true // the DB owns the files and the lock now
 	return db, nil
+}
+
+// planRecovery decides which tables are part of the database and which logs
+// still have to be replayed. Both results are in ascending order.
+func planRecovery(state manifest.State, hasManifest bool, st dirState) (live []manifest.Table, pending []uint64) {
+	if hasManifest {
+		for _, num := range st.logs {
+			if num >= state.LogNum {
+				pending = append(pending, num)
+			}
+		}
+		return slices.Clone(state.Tables), pending
+	}
+	// A new directory, or one written before there was a manifest: every table
+	// belongs, and a log with a table of the same number was flushed.
+	for _, num := range st.tables {
+		live = append(live, manifest.Table{Num: num}) // level 0
+	}
+	for _, num := range st.logs {
+		if _, flushed := slices.BinarySearch(st.tables, num); !flushed {
+			pending = append(pending, num)
+		}
+	}
+	return live, pending
 }
 
 // replayLogs replays the numbered logs in order into a new memtable. It returns
@@ -371,6 +423,9 @@ func (db *DB) flushLoop() {
 			return // closed, and nothing is left to flush
 		}
 		imm, num := db.imm, db.immLogNum
+		// Once imm is flushed, the current log is the oldest one still needed.
+		// It cannot change before then: the next rotation waits for imm.
+		logNum := db.logNum
 
 		// The slow part runs without the lock. imm is frozen, so reading it is safe.
 		db.mu.Unlock()
@@ -378,6 +433,18 @@ func (db *DB) flushLoop() {
 		var r *sstable.Reader
 		if err == nil {
 			r, err = sstable.Open(filepath.Join(db.dir, tableName(num)))
+		}
+		if err == nil {
+			// The table must be recorded before its log is deleted: Open removes
+			// tables that the manifest does not list.
+			err = db.manifest.Append(manifest.Edit{
+				Add:     []manifest.Table{{Num: num}},
+				LogNum:  logNum,
+				LastSeq: r.MaxSeq(),
+			})
+			if err != nil {
+				r.Close()
+			}
 		}
 		db.mu.Lock()
 
@@ -393,8 +460,8 @@ func (db *DB) flushLoop() {
 		// never in neither.
 		db.tables = append([]*sstable.Reader{r}, db.tables...)
 		db.imm = nil
-		// The table is synced, so the log is no longer needed. If the delete
-		// fails the log is harmless: Open sees the table and drops it.
+		// The table is synced and recorded, so the log is no longer needed. If
+		// the delete fails the log is harmless: its number is below LogNum.
 		_ = removeFiles(db.dir, logName(num))
 		db.cond.Broadcast() // a writer may be waiting for imm to become free
 	}
@@ -467,6 +534,9 @@ func (db *DB) Close() error {
 		if cerr := t.Close(); err == nil {
 			err = cerr
 		}
+	}
+	if cerr := db.manifest.Close(); err == nil {
+		err = cerr
 	}
 	// Last, so that nobody else can open the directory while files are in use.
 	if cerr := db.lock.Close(); err == nil {
