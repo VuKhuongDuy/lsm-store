@@ -6,7 +6,9 @@
 // WAL take over, and a background goroutine writes the frozen one to an
 // immutable on-disk table (SSTable). Opening a directory again turns whatever
 // is left in the WAL into a table the same way. Reads check the memtable, the
-// frozen memtable, then the tables from newest to oldest.
+// frozen memtable, then the tables from newest to oldest. Another goroutine
+// merges tables into deeper levels (compaction) to keep reads and disk usage in
+// check.
 //
 // The MANIFEST records which tables are part of the database. A file is only
 // deleted after the MANIFEST no longer needs it.
@@ -21,12 +23,12 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"lsmstore/internal/ikey"
 	"lsmstore/internal/manifest"
 	"lsmstore/internal/memtable"
-	"lsmstore/internal/sstable"
 	"lsmstore/internal/wal"
 )
 
@@ -70,19 +72,26 @@ type Options struct {
 	// MemtableSize is the approximate size at which the memtable is flushed to
 	// a table. Zero means 4MB.
 	MemtableSize int
+
+	// Set by tests only.
+	noCompaction    bool
+	pauseCompaction bool  // holds compaction back, but writers still respect L0
+	levelBaseSize   int64 // zero means 10MB
+	tableFileSize   int64 // zero means 2MB
 }
 
 // DB is an embedded key-value store. It is safe for concurrent use.
 //
-// Everything below is protected by mu. The flush goroutine releases mu while it
-// writes a table, so the slow disk work never blocks readers or writers.
+// Everything below is protected by mu. The flush and compaction goroutines
+// release mu while they write tables, so the slow disk work never blocks
+// readers or writers.
 type DB struct {
 	mu   sync.RWMutex
-	cond *sync.Cond // on mu: signals "imm changed" and "closed"
+	cond *sync.Cond // on mu: signals a change of imm, the tables, err or closed
 	dir  string
 
 	lock     *os.File         // holds the directory lock until Close
-	manifest *manifest.Writer // used only by the flush goroutine once Open returns
+	manifest *manifest.Writer // after Open, used through record only
 	walOpts  wal.Options
 	memLimit int
 
@@ -95,13 +104,23 @@ type DB struct {
 	imm       *memtable.Memtable
 	immLogNum uint64
 
-	nextNum uint64            // the highest file number handed out so far
-	tables  []*sstable.Reader // newest first
-	lastSeq uint64            // sequence number of the most recent write
+	nextNum uint64 // the highest file number handed out so far
+	levels  levels // the tables
+	lastSeq uint64 // sequence number of the most recent write
 
-	closed    bool
-	err       error // sticky: a background failure that stops all writes
-	flushDone sync.WaitGroup
+	manifestMu sync.Mutex // serializes the two goroutines' manifest writes
+
+	compacting    bool
+	compactPtr    [numLevels][]byte // where the last compaction of a level ended
+	noCompaction  bool
+	paused        bool // set by tests to hold compaction back
+	levelBaseSize int64
+	tableFileSize int64
+
+	closed     bool
+	closing    atomic.Bool // like closed, but readable without mu
+	err        error       // sticky: a background failure that stops all writes
+	background sync.WaitGroup
 }
 
 // Open opens the database stored in dir, creating the directory if needed. It
@@ -136,12 +155,12 @@ func Open(dir string, opts *Options) (*DB, error) {
 	}
 	var (
 		opened bool
-		tables []*sstable.Reader // newest first
+		tables levels
 		mw     *manifest.Writer
 	)
 	defer func() {
 		if !opened {
-			closeReaders(tables)
+			tables.release()
 			if mw != nil {
 				mw.Close()
 			}
@@ -157,20 +176,26 @@ func Open(dir string, opts *Options) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	live, pending := planRecovery(state, exists, st)
+	live, pending, err := planRecovery(state, exists, st)
+	if err != nil {
+		return nil, err
+	}
 
 	// Open every live table before changing anything. A missing or damaged one
 	// is data loss that must be reported, with all files left for inspection.
 	// The sequence number must continue after everything on disk, including
 	// data that is no longer in any WAL.
 	lastSeq := state.LastSeq
-	for i := len(live) - 1; i >= 0; i-- {
-		r, err := sstable.Open(filepath.Join(dir, tableName(live[i].Num)))
+	for _, listed := range live {
+		if int(listed.Level) >= numLevels {
+			return nil, fmt.Errorf("lsmstore: table %d is at level %d: %w", listed.Num, listed.Level, manifest.ErrCorrupt)
+		}
+		t, err := openTable(dir, listed.Num)
 		if err != nil {
 			return nil, err
 		}
-		tables = append(tables, r)
-		lastSeq = max(lastSeq, r.MaxSeq())
+		tables.add(int(listed.Level), t)
+		lastSeq = max(lastSeq, t.MaxSeq())
 	}
 
 	// Replay the remaining logs, oldest first, into one memtable.
@@ -185,15 +210,15 @@ func Open(dir string, opts *Options) (*DB, error) {
 		if err := writeSSTable(dir, num, mem); err != nil {
 			return nil, fmt.Errorf("lsmstore: flush recovered WAL: %w", err)
 		}
-		r, err := sstable.Open(filepath.Join(dir, tableName(num)))
+		t, err := openTable(dir, num)
 		if err != nil {
 			return nil, err
 		}
-		// Keep live ascending and tables descending by number.
+		tables.add(0, t)
+		// The manifest wants its tables in ascending order of number.
 		i, _ := slices.BinarySearchFunc(live, num, func(t manifest.Table, num uint64) int {
 			return cmp.Compare(t.Num, num)
 		})
-		tables = slices.Insert(tables, len(live)-i, r)
 		live = slices.Insert(live, i, manifest.Table{Num: num})
 	}
 
@@ -237,33 +262,53 @@ func Open(dir string, opts *Options) (*DB, error) {
 		wal:      w,
 		logNum:   logNum,
 		nextNum:  logNum,
-		tables:   tables,
+		levels:   tables,
 		lastSeq:  lastSeq,
+
+		noCompaction:  o.noCompaction,
+		paused:        o.pauseCompaction,
+		levelBaseSize: o.levelBaseSize,
+		tableFileSize: o.tableFileSize,
 	}
 	if db.memLimit <= 0 {
 		db.memLimit = defaultMemtableSize
 	}
+	if db.levelBaseSize <= 0 {
+		db.levelBaseSize = defaultLevelBaseSize
+	}
+	if db.tableFileSize <= 0 {
+		db.tableFileSize = defaultTableFileSize
+	}
 	db.cond = sync.NewCond(&db.mu)
-	db.flushDone.Add(1)
+	db.background.Add(2)
 	go db.flushLoop()
+	go db.compactLoop()
 	opened = true // the DB owns the files and the lock now
 	return db, nil
 }
 
 // planRecovery decides which tables are part of the database and which logs
 // still have to be replayed. Both results are in ascending order.
-func planRecovery(state manifest.State, hasManifest bool, st dirState) (live []manifest.Table, pending []uint64) {
+//
+// Without a manifest, tables can only be left over from a first Open that was
+// interrupted, and then each still has its log. A table without one means the
+// manifest was lost. Which tables compaction had replaced is then unknown, and
+// adopting them all could bring deleted keys back, so that is an error.
+func planRecovery(state manifest.State, hasManifest bool, st dirState) (live []manifest.Table, pending []uint64, err error) {
 	if hasManifest {
 		for _, num := range st.logs {
 			if num >= state.LogNum {
 				pending = append(pending, num)
 			}
 		}
-		return slices.Clone(state.Tables), pending
+		return slices.Clone(state.Tables), pending, nil
 	}
-	// A new directory, or one written before there was a manifest: every table
-	// belongs, and a log with a table of the same number was flushed.
+	// Every table belongs, and a log with a table of the same number was flushed.
 	for _, num := range st.tables {
+		if _, found := slices.BinarySearch(st.logs, num); !found {
+			return nil, nil, fmt.Errorf("lsmstore: %s is missing, table %d cannot be placed: %w",
+				manifest.FileName, num, manifest.ErrCorrupt)
+		}
 		live = append(live, manifest.Table{Num: num}) // level 0
 	}
 	for _, num := range st.logs {
@@ -271,7 +316,7 @@ func planRecovery(state manifest.State, hasManifest bool, st dirState) (live []m
 			pending = append(pending, num)
 		}
 	}
-	return live, pending
+	return live, pending, nil
 }
 
 // replayLogs replays the numbered logs in order into a new memtable. It returns
@@ -301,12 +346,6 @@ func removeFiles(dir string, names ...string) error {
 		}
 	}
 	return nil
-}
-
-func closeReaders(rs []*sstable.Reader) {
-	for _, r := range rs {
-		r.Close()
-	}
 }
 
 // walOptions maps the public Options to the WAL's options.
@@ -374,10 +413,11 @@ func (db *DB) write(kind ikey.Kind, key, value []byte) error {
 // rotate freezes the full memtable and starts a new memtable and WAL. The
 // caller holds db.mu.
 func (db *DB) rotate() error {
-	// Only one memtable may wait for its flush. If the disk is slower than the
-	// writers, they wait here instead of filling memory. Wait releases db.mu, so
-	// the flush goroutine can finish.
-	for db.imm != nil && !db.closed && db.err == nil {
+	// Only one memtable may wait for its flush, and L0 may only grow so far. If
+	// the disk is slower than the writers, they wait here instead of filling
+	// memory or piling up tables. Wait releases db.mu, so the background
+	// goroutines can finish.
+	for (db.imm != nil || !db.noCompaction && len(db.levels[0]) >= l0Stop) && !db.closed && db.err == nil {
 		db.cond.Wait()
 	}
 	if db.closed {
@@ -411,7 +451,7 @@ func (db *DB) rotate() error {
 // flushLoop writes frozen memtables to tables until the DB is closed. It runs
 // as one goroutine and holds db.mu whenever it is not doing disk I/O.
 func (db *DB) flushLoop() {
-	defer db.flushDone.Done()
+	defer db.background.Done()
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -430,20 +470,20 @@ func (db *DB) flushLoop() {
 		// The slow part runs without the lock. imm is frozen, so reading it is safe.
 		db.mu.Unlock()
 		err := writeSSTable(db.dir, num, imm)
-		var r *sstable.Reader
+		var t *table
 		if err == nil {
-			r, err = sstable.Open(filepath.Join(db.dir, tableName(num)))
+			t, err = openTable(db.dir, num)
 		}
 		if err == nil {
 			// The table must be recorded before its log is deleted: Open removes
 			// tables that the manifest does not list.
-			err = db.manifest.Append(manifest.Edit{
+			err = db.record(manifest.Edit{
 				Add:     []manifest.Table{{Num: num}},
 				LogNum:  logNum,
-				LastSeq: r.MaxSeq(),
+				LastSeq: t.MaxSeq(),
 			})
 			if err != nil {
-				r.Close()
+				t.release()
 			}
 		}
 		db.mu.Lock()
@@ -458,7 +498,7 @@ func (db *DB) flushLoop() {
 
 		// One critical section: a reader sees the data in imm or in the table,
 		// never in neither.
-		db.tables = append([]*sstable.Reader{r}, db.tables...)
+		db.levels.add(0, t)
 		db.imm = nil
 		// The table is synced and recorded, so the log is no longer needed. If
 		// the delete fails the log is harmless: its number is below LogNum.
@@ -495,25 +535,20 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 			return bytes.Clone(value), nil
 		}
 	}
-	for _, t := range db.tables {
-		value, kind, ok, err := t.Get(key, db.lastSeq)
-		if err != nil {
-			// Do not turn damaged data into "not found".
-			return nil, fmt.Errorf("lsmstore: read table: %w", err)
-		}
-		if !ok {
-			continue
-		}
-		if kind == ikey.KindDelete {
-			return nil, ErrNotFound
-		}
-		return value, nil // the table already returned a private copy
+	value, kind, ok, err := db.levels.get(key, db.lastSeq)
+	if err != nil {
+		// Do not turn damaged data into "not found".
+		return nil, fmt.Errorf("lsmstore: read table: %w", err)
 	}
-	return nil, ErrNotFound
+	if !ok || kind == ikey.KindDelete {
+		return nil, ErrNotFound
+	}
+	return value, nil // the table already returned a private copy
 }
 
-// Close finishes any flush in progress, then closes the database. Writes that
-// are waiting for a flush fail with ErrClosed. Calling Close again returns nil.
+// Close finishes any flush in progress, abandons any compaction, and closes the
+// database. Writes that are waiting fail with ErrClosed. Calling Close again
+// returns nil.
 func (db *DB) Close() error {
 	db.mu.Lock()
 	if db.closed {
@@ -521,19 +556,18 @@ func (db *DB) Close() error {
 		return nil
 	}
 	db.closed = true
-	db.cond.Broadcast() // wake the flush goroutine and any waiting writer
+	db.closing.Store(true)
+	db.cond.Broadcast() // wake the goroutines and any waiting writer
 	db.mu.Unlock()
 
-	// Wait without holding the lock: the flush goroutine needs it to finish.
-	db.flushDone.Wait()
+	// Wait without holding the lock: the goroutines need it to finish.
+	db.background.Wait()
 
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	err := db.wal.Close()
-	for _, t := range db.tables {
-		if cerr := t.Close(); err == nil {
-			err = cerr
-		}
+	if cerr := db.levels.release(); err == nil {
+		err = cerr
 	}
 	if cerr := db.manifest.Close(); err == nil {
 		err = cerr

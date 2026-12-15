@@ -15,14 +15,14 @@ import (
 // the time. An entry costs roughly its key and value plus a fixed overhead, so
 // a 2KB memtable holds a few dozen of the entries used below.
 func flushOpts(memtableSize int) *Options {
-	return &Options{SyncPolicy: SyncInterval, MemtableSize: memtableSize}
+	return &Options{SyncPolicy: SyncInterval, MemtableSize: memtableSize, noCompaction: true}
 }
 
 // tableCount returns how many tables the DB has finished flushing.
 func tableCount(db *DB) int {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	return len(db.tables)
+	return len(db.levels.all())
 }
 
 // padUntilTables writes filler keys until at least want tables exist. Flushing

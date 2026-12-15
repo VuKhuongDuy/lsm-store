@@ -17,9 +17,10 @@ import (
 type Iterator struct {
 	db       *DB
 	merged   *iterator.Merging
-	start    []byte // inclusive; nil means from the first key
-	end      []byte // exclusive; nil means to the last key
-	snapshot uint64 // entries with a larger sequence number are invisible
+	tables   []*table // held open until Close
+	start    []byte   // inclusive; nil means from the first key
+	end      []byte   // exclusive; nil means to the last key
+	snapshot uint64   // entries with a larger sequence number are invisible
 
 	decided    []byte // the last user key whose outcome is settled
 	key, value []byte // the current pair, nil when there is none
@@ -43,12 +44,15 @@ func (db *DB) NewIterator(start, end []byte) (*Iterator, error) {
 	if db.imm != nil {
 		sources = append(sources, db.imm.NewIterator())
 	}
-	for _, t := range db.tables {
+	tables := db.levels.all()
+	for _, t := range tables {
+		t.ref()
 		sources = append(sources, t.NewIterator())
 	}
 	return &Iterator{
 		db:     db,
 		merged: iterator.NewMerging(sources...),
+		tables: tables,
 		// Clone keeps nil (open) and empty apart.
 		start:    bytes.Clone(start),
 		end:      bytes.Clone(end),
@@ -116,7 +120,13 @@ func (it *Iterator) Err() error { return it.err }
 
 // Close releases the iterator and returns Err. It is safe to call twice.
 func (it *Iterator) Close() error {
-	it.closed = true
+	if !it.closed {
+		for _, t := range it.tables {
+			// Nothing was written to these files, so closing cannot lose data.
+			_ = t.release()
+		}
+	}
+	it.closed, it.tables = true, nil
 	it.key, it.value, it.merged = nil, nil, nil
 	return it.err
 }

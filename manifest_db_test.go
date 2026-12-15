@@ -188,25 +188,6 @@ func TestNewLogNumberNotBelowLogNum(t *testing.T) {
 	mustGet(t, db, "k", "v")
 }
 
-// A directory written by Phase 2 has no manifest. All its tables are adopted,
-// and the old rule decides which logs were already flushed.
-func TestOpenAdoptsPhase2Directory(t *testing.T) {
-	dir := t.TempDir()
-	writeTableFile(t, filepath.Join(dir, tableName(1)), 1, "a", "1")
-	writeTableFile(t, filepath.Join(dir, tableName(3)), 2, "b", "2")
-	writeLog(t, filepath.Join(dir, logName(3)), 2, "flushed-already", "x")
-	writeLog(t, filepath.Join(dir, logName(4)), 3, "c", "3")
-
-	db := mustOpen(t, dir, nil)
-	mustGet(t, db, "a", "1")
-	mustGet(t, db, "b", "2")
-	mustGet(t, db, "c", "3")
-	mustNotFound(t, db, "flushed-already")
-	if got := manifestTables(t, dir); !slices.Equal(got, []uint64{1, 3, 4}) {
-		t.Fatalf("manifest lists %v, want [1 3 4]", got)
-	}
-}
-
 // The table is written but cannot be recorded. Its log must be kept, or the
 // next Open would delete the table as an orphan and nothing would be left.
 func TestManifestAppendFailureKeepsData(t *testing.T) {
@@ -386,14 +367,15 @@ func TestCrashAtEveryRecoveryStep(t *testing.T) {
 	}
 }
 
-// A directory without a manifest (written by Phase 2) may crash in the middle of
-// its first recovery too: the new table exists, the manifest does not.
+// The very first Open of a directory may crash after writing the recovery table
+// and before writing the manifest. The logs are all still there.
 func TestCrashDuringAdoption(t *testing.T) {
 	dir := t.TempDir()
-	writeTableEntries(t, dir, 2, put(1, "a", "a1"), put(2, "b", "b1"), put(3, "c", "c1"))
-	writeLogEntries(t, filepath.Join(dir, logName(3)), put(4, "a", "a2"), del(5, "b"))
-	writeLogEntries(t, filepath.Join(dir, logName(4)), put(6, "d", "d1"), put(7, "a", "a3"))
-	writeTableEntries(t, dir, 4, put(4, "a", "a2"), del(5, "b"), put(6, "d", "d1"), put(7, "a", "a3"))
+	first := []wal.Entry{put(1, "a", "a1"), put(2, "b", "b1"), put(3, "c", "c1"), put(4, "a", "a2"), del(5, "b")}
+	second := []wal.Entry{put(6, "d", "d1"), put(7, "a", "a3")}
+	writeLogEntries(t, filepath.Join(dir, logName(3)), first...)
+	writeLogEntries(t, filepath.Join(dir, logName(4)), second...)
+	writeTableEntries(t, dir, 4, append(first, second...)...)
 
 	checkRecovers(t, dir, "table written, no manifest yet")
 }

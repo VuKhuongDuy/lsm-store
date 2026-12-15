@@ -20,7 +20,7 @@ var fastOpts = &Options{SyncPolicy: SyncInterval}
 // flushingOpts also shrinks the memtable so that the random workload below
 // rotates and flushes constantly: values are up to 64 bytes and an entry costs
 // about 80, so 16KB fills after roughly 200 writes.
-var flushingOpts = &Options{SyncPolicy: SyncInterval, MemtableSize: 16 << 10}
+var flushingOpts = &Options{SyncPolicy: SyncInterval, MemtableSize: 16 << 10, noCompaction: true}
 
 // checkAgainstModel asserts that db holds exactly the entries of model, over
 // the given key space. Keys missing from model must be reported as not found.

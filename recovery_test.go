@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"lsmstore/internal/ikey"
+	"lsmstore/internal/manifest"
 	"lsmstore/internal/sstable"
 	"lsmstore/internal/wal"
 )
@@ -135,8 +136,8 @@ func TestNewerTableShadowsOlder(t *testing.T) {
 	mustGet(t, db, "k", "2") // memtable over table
 	db = reopen(db)
 
-	if len(db.tables) != 2 {
-		t.Fatalf("tables = %d, want 2", len(db.tables))
+	if len(db.levels.all()) != 2 {
+		t.Fatalf("tables = %d, want 2", len(db.levels.all()))
 	}
 	mustGet(t, db, "k", "2") // newer table over older table
 	mustGet(t, db, "only-in-oldest", "yes")
@@ -147,8 +148,8 @@ func TestNewerTableShadowsOlder(t *testing.T) {
 
 	// The tombstone is now in the newest table. The search must stop there,
 	// even though both older tables still hold a value for k.
-	if len(db.tables) != 3 {
-		t.Fatalf("tables = %d, want 3", len(db.tables))
+	if len(db.levels.all()) != 3 {
+		t.Fatalf("tables = %d, want 3", len(db.levels.all()))
 	}
 	mustNotFound(t, db, "k")
 	mustGet(t, db, "only-in-oldest", "yes")
@@ -193,6 +194,7 @@ func TestOpenReportsCorruptTable(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "000001.sst")
 	writeFile(t, path, []byte("this is not a table, but it is long enough to hold a footer"))
+	writeManifestState(t, dir, manifest.State{Tables: level0(1), LogNum: 2})
 
 	db, err := Open(dir, nil)
 	if err == nil {
@@ -222,6 +224,7 @@ func TestGetReportsCorruptBlock(t *testing.T) {
 	}
 	data[0] ^= 0xFF // the first byte of the first data block
 	writeFile(t, path, data)
+	writeManifestState(t, dir, manifest.State{Tables: level0(1, 2), LogNum: 3, LastSeq: 2})
 
 	db := mustOpen(t, dir, nil)
 	v, err := db.Get([]byte("k"))
