@@ -144,41 +144,190 @@ func TestBlockTooShort(t *testing.T) {
 	}
 }
 
-func TestBlockMalformedContents(t *testing.T) {
-	// seal appends a correct checksum, so only the entry decoding can notice
-	// that the contents are garbage.
-	seal := func(contents []byte) []byte {
-		sum := crc32.Checksum(contents, crc32.MakeTable(crc32.Castagnoli))
-		return binary.LittleEndian.AppendUint32(bytes.Clone(contents), sum)
+// sealBlock builds a block from raw entry bytes and a restart list, with a
+// correct checksum, so only the decoding can notice that the contents are
+// garbage.
+func sealBlock(entries []byte, restarts ...uint32) []byte {
+	b := bytes.Clone(entries)
+	for _, r := range restarts {
+		b = binary.LittleEndian.AppendUint32(b, r)
 	}
+	return withChecksum(binary.LittleEndian.AppendUint32(b, uint32(len(restarts))))
+}
+
+// withChecksum appends the checksum of contents.
+func withChecksum(contents []byte) []byte {
+	return binary.LittleEndian.AppendUint32(bytes.Clone(contents), crc32.Checksum(contents, crcTable))
+}
+
+func TestBlockMalformedContents(t *testing.T) {
 	put := byte(ikey.KindPut)
 	hugeUvarint := binary.AppendUvarint(nil, ^uint64(0))
 
-	// Layout: kind | seq | key length | key | value length | value
+	// Layout: kind | seq | shared | unshared | key delta | value length | value
 	tests := []struct {
-		name     string
-		contents []byte
+		name    string
+		entries []byte
 	}{
-		{"unknown kind", []byte{7, 1, 1, 'a', 0}},
+		{"unknown kind", []byte{7, 1, 0, 1, 'a', 0}},
 		{"kind only", []byte{put}},
 		{"truncated seq", []byte{put, 0x80}},
-		{"missing key length", []byte{put, 1}},
-		{"key length exceeds block", []byte{put, 1, 100, 'a'}},
-		{"huge key length", append([]byte{put, 1}, hugeUvarint...)},
-		{"missing value length", []byte{put, 1, 1, 'a'}},
-		{"value length exceeds block", []byte{put, 1, 1, 'a', 50, 'x'}},
-		{"huge value length", append([]byte{put, 1, 1, 'a'}, hugeUvarint...)},
-		{"garbage after a valid entry", []byte{put, 5, 1, 'a', 0, put}},
+		{"missing shared length", []byte{put, 1}},
+		{"first entry shares a prefix", []byte{put, 1, 1, 1, 'a', 0}},
+		{"shared exceeds the previous key", []byte{put, 2, 0, 1, 'a', 0, put, 1, 5, 1, 'b', 0}},
+		{"missing key length", []byte{put, 1, 0}},
+		{"key length exceeds block", []byte{put, 1, 0, 100, 'a'}},
+		{"huge key length", append([]byte{put, 1, 0}, hugeUvarint...)},
+		{"missing value length", []byte{put, 1, 0, 1, 'a'}},
+		{"value length exceeds block", []byte{put, 1, 0, 1, 'a', 50, 'x'}},
+		{"huge value length", append([]byte{put, 1, 0, 1, 'a'}, hugeUvarint...)},
+		{"huge shared length", append([]byte{put, 1}, append(hugeUvarint, 1, 'a', 0)...)},
+		{"garbage after a valid entry", []byte{put, 5, 0, 1, 'a', 0, put}},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			blk := mustParse(t, seal(tt.contents))
+			blk := mustParse(t, sealBlock(tt.entries, 0))
 			// Seek past everything so the whole block has to be decoded.
 			if _, _, err := blk.seek([]byte("zzz"), 0); !errors.Is(err, ErrCorrupt) {
 				t.Fatalf("seek error = %v, want ErrCorrupt", err)
 			}
 		})
+	}
+}
+
+// The restart list after the entries is as untrusted as the entries.
+func TestBlockMalformedRestarts(t *testing.T) {
+	put := byte(ikey.KindPut)
+	one := []byte{put, 1, 0, 1, 'a', 0}                   // key "a", 6 bytes
+	two := append(bytes.Clone(one), put, 0, 1, 1, 'b', 0) // key "ab": shares 1 byte
+
+	tests := []struct {
+		name string
+		raw  []byte
+	}{
+		{"no restart count", withChecksum(one[:3])},
+		{"restart count larger than the block", withChecksum(binary.LittleEndian.AppendUint32(bytes.Clone(one), 1000))},
+		{"entries without restarts", sealBlock(one)},
+		{"restarts without entries", sealBlock(nil, 0)},
+		{"first restart is not zero", sealBlock(one, 1)},
+		{"restart past the entries", sealBlock(one, 0, 99)},
+		{"restart at the end of the entries", sealBlock(one, 0, 6)},
+		{"restarts repeat", sealBlock(two, 0, 0)},
+		{"restarts descend", sealBlock(two, 0, 6, 3)},
+		{"restart on an entry that shares a prefix", sealBlock(two, 0, 6)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blk := mustParse(t, tt.raw)
+			if _, _, err := blk.seek([]byte("zzz"), 0); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("seek error = %v, want ErrCorrupt", err)
+			}
+		})
+	}
+}
+
+// prefixedEntries returns n entries whose keys share a long prefix, as the keys
+// of a real workload do.
+func prefixedEntries(n int) []entry {
+	entries := make([]entry, n)
+	for i := range entries {
+		entries[i] = entry{
+			key:   []byte(fmt.Sprintf("user:session:%06d", i)),
+			seq:   uint64(i%100 + 1),
+			kind:  ikey.KindPut,
+			value: []byte(fmt.Sprintf("val%05d", i)),
+		}
+	}
+	return entries
+}
+
+// oldEncodedSize is what the entries took before prefix compression: every
+// entry carried its whole key.
+func oldEncodedSize(entries []entry) int {
+	size := checksumSize
+	for _, e := range entries {
+		size += 1 + len(binary.AppendUvarint(nil, e.seq))
+		size += len(binary.AppendUvarint(nil, uint64(len(e.key)))) + len(e.key)
+		size += len(binary.AppendUvarint(nil, uint64(len(e.value)))) + len(e.value)
+	}
+	return size
+}
+
+func TestPrefixCompressionShrinksBlocks(t *testing.T) {
+	entries := prefixedEntries(100)
+	got, old := len(buildBlock(entries)), oldEncodedSize(entries)
+	// Keys are 19 bytes and differ in the last digits, so well over a quarter
+	// of the block must disappear.
+	if got > old*3/4 {
+		t.Fatalf("block is %d bytes, want at most %d (%d without compression)", got, old*3/4, old)
+	}
+}
+
+func TestBlockRestartPoints(t *testing.T) {
+	const n = 100
+	entries := prefixedEntries(n)
+	raw := buildBlock(entries)
+
+	count := int(binary.LittleEndian.Uint32(raw[len(raw)-8:]))
+	if want := (n + restartInterval - 1) / restartInterval; count != want {
+		t.Fatalf("%d restarts, want %d for %d entries", count, want, n)
+	}
+	trailer := raw[len(raw)-8-4*count : len(raw)-8]
+	previous := -1
+	for i := 0; i < count; i++ {
+		off := int(binary.LittleEndian.Uint32(trailer[4*i:]))
+		if i == 0 && off != 0 {
+			t.Fatalf("first restart at %d, want 0", off)
+		}
+		if off <= previous {
+			t.Fatalf("restart %d at %d does not follow %d", i, off, previous)
+		}
+		previous = off
+		// kind | seq (one byte, below 128) | shared: a restart shares nothing.
+		if shared := raw[off+2]; shared != 0 {
+			t.Fatalf("entry at restart %d shares %d bytes", i, shared)
+		}
+	}
+}
+
+// Seeking through the restart list must give the answer of a plain scan, for
+// every target, including those before, between and after the stored entries.
+func TestBlockSeekMatchesLinearScan(t *testing.T) {
+	var entries []entry
+	for k := 0; k < 60; k++ {
+		key := []byte(fmt.Sprintf("user:%04d", 3*k))
+		for v := 3; v >= 1; v-- { // newest first
+			if (k+v)%4 == 0 {
+				continue
+			}
+			entries = append(entries, entry{key: key, seq: uint64(10 * v), kind: ikey.KindPut, value: []byte{byte(k), byte(v)}})
+		}
+	}
+	blk := mustParse(t, buildBlock(entries))
+
+	targets := [][]byte{nil, []byte("a"), []byte("user"), []byte("user:"), []byte("zzz")}
+	for k := 0; k < 190; k++ {
+		targets = append(targets, []byte(fmt.Sprintf("user:%04d", k)), []byte(fmt.Sprintf("user:%04dx", k)))
+	}
+	for _, key := range targets {
+		for _, seq := range []uint64{0, 5, 10, 15, 20, 25, 30, 31, ^uint64(0)} {
+			var want *entry
+			for i := range entries {
+				if ikey.Compare(entries[i].key, entries[i].seq, key, seq) >= 0 {
+					want = &entries[i]
+					break
+				}
+			}
+			got, ok, err := blk.seek(key, seq)
+			if err != nil {
+				t.Fatalf("seek(%q,%d): %v", key, seq, err)
+			}
+			if (want != nil) != ok || (ok && !sameEntry(got, *want)) {
+				t.Fatalf("seek(%q,%d) = %+v, ok %v; want %+v", key, seq, got, ok, want)
+			}
+		}
 	}
 }
 
@@ -199,9 +348,10 @@ func TestBuilderSizeAndReset(t *testing.T) {
 	if b.empty() {
 		t.Fatal("builder with entries must not be empty")
 	}
-	// size counts the contents only; finish adds the 4-byte checksum.
-	if got := len(b.finish()); got != last+4 {
-		t.Fatalf("finished block is %d bytes, want %d", got, last+4)
+	// size counts the entries only; finish adds the restart list (one restart
+	// for five entries, plus the count) and the 4-byte checksum.
+	if got, want := len(b.finish()), last+4+4+4; got != want {
+		t.Fatalf("finished block is %d bytes, want %d", got, want)
 	}
 
 	b.reset()

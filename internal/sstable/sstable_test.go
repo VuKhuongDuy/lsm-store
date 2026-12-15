@@ -20,7 +20,7 @@ import (
 // so that an accidental change of the on-disk format fails a test.
 const (
 	testFooterSize = 52
-	testMagic      = uint64(0x4C534D5353540001)
+	testMagic      = uint64(0x4C534D5353540002)
 )
 
 // genEntries returns n entries sorted by ikey.Compare. Keys use even numbers
@@ -487,6 +487,7 @@ func TestBadFooterRejected(t *testing.T) {
 		indexOffset, indexSize, magic uint64
 	}{
 		{"wrong magic", 0, body, testMagic + 1},
+		{"table written without prefix compression", 0, body, 0x4C534D5353540001},
 		{"huge index size", 0, 1 << 40, testMagic},
 		{"index offset past the file", 1 << 40, 10, testMagic},
 		{"offset plus size overflows", maxU - 10, 100, testMagic},
@@ -595,4 +596,19 @@ func TestConcurrentGet(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// End to end: a table of keys with long shared prefixes is much smaller than
+// the same entries stored whole.
+func TestTableSmallerWithSharedPrefixes(t *testing.T) {
+	entries := prefixedEntries(5000)
+	r := newTable(t, entries)
+	old := oldEncodedSize(entries)
+	// The index and filter add a little, so allow some room above the blocks.
+	if size := int(r.FileSize()); size > old*8/10 {
+		t.Fatalf("table is %d bytes, want at most %d (%d without compression)", size, old*8/10, old)
+	}
+	for _, i := range []int{0, 1, 15, 16, 17, 2500, 4999} {
+		assertFound(t, r, entries[i])
+	}
 }

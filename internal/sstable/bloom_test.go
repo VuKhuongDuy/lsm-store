@@ -109,7 +109,7 @@ func TestTableWithoutFilterStillReads(t *testing.T) {
 func TestBadFilterRejected(t *testing.T) {
 	seal := func(contents ...byte) []byte {
 		b := blockBuilder{buf: contents}
-		return b.finish()
+		return b.finishRaw()
 	}
 	var empty blockBuilder
 	index := empty.finish() // a valid index block with no entries

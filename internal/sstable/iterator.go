@@ -11,8 +11,8 @@ import (
 // iterators may read the same Reader.
 type Iterator struct {
 	r     *Reader
-	block int    // index of the data block being read
-	rest  []byte // the part of that block not decoded yet
+	block int         // index of the data block being read
+	rd    entryReader // decodes the rest of that block
 	cur   entry
 	valid bool
 	err   error // sticky: once reading fails, the iterator stays invalid
@@ -38,9 +38,17 @@ func (it *Iterator) Seek(key []byte, seq uint64) {
 	if i == len(index) {
 		return // sorts after everything in the table
 	}
-	if !it.load(i) {
+	l, ok := it.load(i)
+	if !ok {
 		return
 	}
+	// Start at the restart before the target, not at the start of the block.
+	off, err := l.seekOffset(key, seq)
+	if err != nil {
+		it.fail(err)
+		return
+	}
+	it.rd.rest, it.rd.prev = l.entries[off:], nil
 	for it.decode() {
 		if ikey.Compare(it.cur.key, it.cur.seq, key, seq) >= 0 {
 			return
@@ -56,46 +64,54 @@ func (it *Iterator) Next() {
 	if !it.valid {
 		return
 	}
-	if len(it.rest) == 0 {
+	if len(it.rd.rest) == 0 {
 		next := it.block + 1
 		if next == len(it.r.index) {
 			it.valid = false
 			return
 		}
-		if !it.load(next) {
+		if _, ok := it.load(next); !ok {
 			return
 		}
 	}
 	it.decode()
 }
 
-// load reads data block i. A table has no empty blocks, so one is corrupt.
-func (it *Iterator) load(i int) bool {
+// load reads data block i and points the decoder at its first entry. A table
+// has no empty blocks, so one is corrupt.
+func (it *Iterator) load(i int) (layout, bool) {
 	blk, err := it.r.readBlock(it.r.index[i].block)
-	if err == nil && len(blk.data) == 0 {
+	var l layout
+	if err == nil {
+		l, err = blk.layout()
+	}
+	if err == nil && len(l.entries) == 0 {
 		err = ErrCorrupt
 	}
 	if err != nil {
 		it.fail(err)
-		return false
+		return layout{}, false
 	}
-	it.block, it.rest = i, blk.data
-	return true
+	it.block = i
+	// A new block gets a new key buffer: keys returned from the old block may
+	// still be held by the caller, and this one must not write over them.
+	it.rd = entryReader{rest: l.entries, keep: true}
+	return l, true
 }
 
 // decode makes the next entry of the current block the current one. It returns
 // false if the block is used up or damaged.
 func (it *Iterator) decode() bool {
 	it.valid = false
-	if len(it.rest) == 0 {
+	if len(it.rd.rest) == 0 {
 		return false
 	}
-	e, rest, err := decodeEntry(it.rest)
+	e, err := it.rd.next()
 	if err != nil {
 		it.fail(err)
 		return false
 	}
-	it.cur, it.rest, it.valid = e, rest, true
+	it.cur, it.valid = e, true
 	return true
 }
 
@@ -110,7 +126,8 @@ func (it *Iterator) fail(err error) {
 func (it *Iterator) Valid() bool { return it.valid }
 
 // Key, Seq, Kind and Value read the current entry and must only be called
-// when Valid. The returned slices must not be modified.
+// when Valid. The returned slices must not be modified. They stay valid after
+// Next, so a caller may keep a key without copying it.
 func (it *Iterator) Key() []byte     { return it.cur.key }
 func (it *Iterator) Seq() uint64     { return it.cur.seq }
 func (it *Iterator) Kind() ikey.Kind { return it.cur.kind }

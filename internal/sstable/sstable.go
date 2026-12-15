@@ -2,12 +2,14 @@
 //
 //	data block | data block | ... | filter block | index block | footer
 //
-// The index block uses the same block format as the data blocks. It has one
-// entry per data block: its key and seq are those of the LAST entry in that
-// block, and its value is the block's handle (offset uvarint | size uvarint,
-// where size includes the block's checksum).
+// The data blocks and the index block share one format, described in block.go
+// (prefix-compressed entries and a restart list). The index has one entry per
+// data block: its key and seq are those of the LAST entry in that block, and
+// its value is the block's handle (offset uvarint | size uvarint, where size
+// includes the block's checksum).
 //
-// The filter block is a bloom filter over the user keys; see bloom.go.
+// The filter block is a bloom filter over the user keys, followed only by a
+// checksum; see bloom.go.
 //
 // The footer is 52 bytes, little-endian:
 //
@@ -37,8 +39,10 @@ import (
 const TargetBlockSize = 4096
 
 const (
-	footerSize        = 52
-	magic      uint64 = 0x4C534D5353540001
+	footerSize = 52
+	// The last byte is the format version. It was 1 before keys were stored with
+	// prefix compression; a version 1 file is rejected instead of misread.
+	magic uint64 = 0x4C534D5353540002
 )
 
 var (
@@ -158,12 +162,20 @@ func (w *Writer) flushDataBlock() error {
 
 // writeBlock finishes b, writes it out, and resets it.
 func (w *Writer) writeBlock(b *blockBuilder) (handle, error) {
-	raw := b.finish()
+	h, err := w.writeSealed(b.finish())
+	if err != nil {
+		return handle{}, err
+	}
+	b.reset() // only after the bytes are written: the block aliases the builder
+	return h, nil
+}
+
+// writeSealed writes a block that already has its checksum.
+func (w *Writer) writeSealed(raw []byte) (handle, error) {
 	h := handle{offset: w.offset, size: uint64(len(raw))}
 	if err := w.write(raw); err != nil {
 		return handle{}, err
 	}
-	b.reset() // only after the bytes are written: raw aliases the builder
 	return h, nil
 }
 
@@ -195,7 +207,8 @@ func (w *Writer) Finish() error {
 	if err := w.flushDataBlock(); err != nil {
 		return err
 	}
-	filter, err := w.writeBlock(&blockBuilder{buf: buildFilter(w.hashes)})
+	filterBlock := blockBuilder{buf: buildFilter(w.hashes)}
+	filter, err := w.writeSealed(filterBlock.finishRaw())
 	if err != nil {
 		return err
 	}
@@ -317,10 +330,15 @@ func (r *Reader) load() error {
 		return err
 	}
 
-	rest := indexBlock.data
-	for len(rest) > 0 {
-		var e entry
-		if e, rest, err = decodeEntry(rest); err != nil {
+	l, err := indexBlock.layout()
+	if err != nil {
+		return err
+	}
+	// The reader keeps every key it returns: the index lives as long as r does.
+	d := entryReader{rest: l.entries, keep: true}
+	for len(d.rest) > 0 {
+		e, err := d.next()
+		if err != nil {
 			return err
 		}
 		h, err := decodeHandle(e.value)

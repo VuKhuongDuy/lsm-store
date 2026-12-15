@@ -51,9 +51,62 @@ func FuzzParseBlock(f *testing.F) {
 	})
 }
 
+// checkAgainstScan compares seek, which jumps through the restart list, with a
+// plain scan from the first entry. They can only be compared when the block is
+// well formed: every entry decodes, they are sorted, and each restart sits on
+// the start of an entry that stores its key whole. Otherwise there is no right
+// answer, and only the checks in checkSeek apply.
+func checkAgainstScan(t *testing.T, blk block, key []byte, seq uint64) {
+	t.Helper()
+	l, err := blk.layout()
+	if err != nil {
+		return
+	}
+	var all []entry
+	starts := map[int]bool{}
+	r := entryReader{rest: l.entries, keep: true}
+	for len(r.rest) > 0 {
+		starts[len(l.entries)-len(r.rest)] = true
+		e, err := r.next()
+		if err != nil {
+			return
+		}
+		if n := len(all); n > 0 && ikey.Compare(all[n-1].key, all[n-1].seq, e.key, e.seq) >= 0 {
+			return // not sorted
+		}
+		all = append(all, e)
+	}
+	for i := 0; i < l.count(); i++ {
+		if !starts[int(l.restart(i))] {
+			return // a restart in the middle of an entry
+		}
+	}
+
+	var want *entry
+	for i := range all {
+		if ikey.Compare(all[i].key, all[i].seq, key, seq) >= 0 {
+			want = &all[i]
+			break
+		}
+	}
+	got, ok, err := blk.seek(key, seq)
+	if err != nil {
+		// A restart whose entry shares a prefix is rejected by the search but
+		// is invisible to the scan, so an error is acceptable there.
+		if !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("seek error = %v, want ErrCorrupt", err)
+		}
+		return
+	}
+	if (want != nil) != ok || (ok && !sameEntry(got, *want)) {
+		t.Fatalf("seek(%q,%d) = %+v, ok %v; a scan finds %+v", key, seq, got, ok, want)
+	}
+}
+
 // checkSeek runs seek and checks what it may and may not return.
 func checkSeek(t *testing.T, blk block, key []byte, seq uint64) {
 	t.Helper()
+	checkAgainstScan(t, blk, key, seq)
 	e, ok, err := blk.seek(key, seq)
 	if err != nil {
 		if !errors.Is(err, ErrCorrupt) {
