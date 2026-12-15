@@ -176,6 +176,9 @@ func (w *Writer) write(p []byte) error {
 	return nil
 }
 
+// Size returns the approximate size of the table so far.
+func (w *Writer) Size() uint64 { return w.offset + uint64(w.data.size()) }
+
 // Finish writes the remaining data, the filter, the index and the footer, then
 // syncs and closes the file. If it fails, call Abort to remove the partial file.
 func (w *Writer) Finish() error {
@@ -268,6 +271,7 @@ type Reader struct {
 	index  []indexEntry // kept in memory for the lifetime of the Reader
 	filter bloomFilter  // likewise; nil if the table has none
 	maxSeq uint64
+	size   int64 // of the file
 }
 
 // Open reads the footer, index and filter of the table at path. Data blocks are read
@@ -293,6 +297,7 @@ func (r *Reader) load() error {
 	if fi.Size() < footerSize {
 		return ErrCorrupt
 	}
+	r.size = fi.Size()
 	footerStart := uint64(fi.Size()) - footerSize
 
 	footer := make([]byte, footerSize)
@@ -402,6 +407,32 @@ func (r *Reader) Get(key []byte, snapshotSeq uint64) (value []byte, kind ikey.Ki
 		return nil, 0, false, nil
 	}
 	return bytes.Clone(e.value), e.kind, true, nil
+}
+
+// FileSize returns the size of the table file in bytes.
+func (r *Reader) FileSize() int64 { return r.size }
+
+// Largest returns the largest user key in the table. It comes from the index,
+// so nothing is read. The slice must not be modified.
+func (r *Reader) Largest() []byte {
+	if len(r.index) == 0 {
+		return nil
+	}
+	return r.index[len(r.index)-1].lastKey
+}
+
+// Smallest returns the smallest user key in the table. It reads the first data
+// block. The slice must not be modified.
+func (r *Reader) Smallest() ([]byte, error) {
+	it := r.NewIterator()
+	it.Seek(nil, ^uint64(0))
+	if !it.Valid() {
+		if err := it.Err(); err != nil {
+			return nil, err
+		}
+		return nil, ErrCorrupt // a table always has at least one entry
+	}
+	return it.Key(), nil
 }
 
 // MaxSeq returns the largest sequence number stored in the table.
