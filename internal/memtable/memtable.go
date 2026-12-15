@@ -91,6 +91,18 @@ func (it *Iterator) SeekToFirst() {
 	it.cur = it.m.list.first()
 }
 
+// Seek positions the iterator at the first entry that is not less than
+// (key, seq): the newest version of key visible at seq, or what follows it.
+func (it *Iterator) Seek(key []byte, seq uint64) {
+	it.m.mu.RLock()
+	defer it.m.mu.RUnlock()
+	it.cur = it.m.list.findGE(key, seq, nil)
+}
+
+// Err always returns nil: reading memory cannot fail. It is there so that
+// memtables and tables can be merged through one interface.
+func (it *Iterator) Err() error { return nil }
+
 // Next advances to the following entry. It does nothing if the iterator is
 // not Valid.
 func (it *Iterator) Next() {

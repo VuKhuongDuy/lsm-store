@@ -211,3 +211,40 @@ func TestConcurrentReadersOneWriter(t *testing.T) {
 		}
 	}
 }
+
+func TestIteratorSeek(t *testing.T) {
+	m := New()
+	m.Put(1, ikey.KindPut, []byte("b"), []byte("b1"))
+	m.Put(3, ikey.KindPut, []byte("b"), []byte("b3"))
+	m.Put(2, ikey.KindDelete, []byte("d"), nil)
+
+	tests := []struct {
+		name    string
+		key     string
+		seq     uint64
+		wantKey string // "" means the iterator must be invalid
+		wantSeq uint64
+	}{
+		{"before the first key", "a", 100, "b", 3},
+		{"newest version", "b", 100, "b", 3},
+		{"older snapshot", "b", 2, "b", 1},
+		{"all versions too new", "b", 0, "d", 2},
+		{"between keys", "c", 100, "d", 2},
+		{"after the last key", "e", 100, "", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			it := m.NewIterator()
+			it.Seek([]byte(tt.key), tt.seq)
+			if tt.wantKey == "" {
+				if it.Valid() {
+					t.Fatalf("Valid at %q/%d, want invalid", it.Key(), it.Seq())
+				}
+				return
+			}
+			if !it.Valid() || string(it.Key()) != tt.wantKey || it.Seq() != tt.wantSeq {
+				t.Fatalf("Seek(%q, %d): wrong position", tt.key, tt.seq)
+			}
+		})
+	}
+}
