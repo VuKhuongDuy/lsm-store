@@ -70,7 +70,7 @@ Get: memtable → immutable memtable → L0 (mới nhất trước) → L1..L6 (
 
 **Memtable.** Skip list. Một writer, nhiều reader đồng thời. Khi đạt ngưỡng kích thước thì chuyển thành immutable và tạo memtable + WAL mới; goroutine nền flush immutable ra SSTable rồi xóa WAL cũ.
 
-**SSTable (bất biến).** Gồm: các data block (~4KB, entry sắp xếp), index block (key cuối mỗi block → offset), bloom filter (10 bit/key), footer có magic number và offset của index/filter. Mỗi block có checksum. Chưa nén ở v1.
+**SSTable (bất biến).** Gồm: các data block (~4KB, entry sắp xếp), index block (key cuối mỗi block → offset), bloom filter (10 bit/key), footer có magic number và offset của index/filter. Mỗi block có checksum. Key được nén tiền tố (xem phần "Đã chốt khi làm nén tiền tố"); giá trị chưa nén.
 
 **MANIFEST.** Log append-only ghi các sự kiện thêm/xóa file SSTable theo level và sequence number lớn nhất. Khi `Open`, replay MANIFEST để biết trạng thái hiện tại. Cập nhật MANIFEST phải xong (fsync) trước khi file cũ bị xóa.
 
@@ -185,3 +185,20 @@ Các quyết định này do Claude đề xuất, anh đã duyệt tổng thể 
 
 **Phase 6 — Benchmark và README**
 - Benchmark nằm ở `cmd/lsmbench`; README giải thích kiến trúc và có số liệu thật.
+
+*Đã chốt khi làm Phase 6:*
+- Kịch bản: `fillseq`, `fillrandom`, `readrandom`, `readmiss`, `scan`, `fillsync`. Mỗi kịch bản kiểm tra giá trị đọc được và thoát với mã 1 nếu có kết quả sai.
+- `readmiss` dùng key `<key>m`, nằm giữa các key thật, để chỉ bloom filter mới tránh được việc đọc table.
+- Thư viện không có hàm chờ compaction xong, nên benchmark đợi cho đến khi danh sách file trong thư mục đứng yên 1 giây. API công khai không đổi vì benchmark.
+- Dọn API: bỏ ghi chú nội bộ khỏi godoc của `DB`, thêm `Example` chạy được. Phần công khai vẫn chỉ gồm `Open`, `DB`, `Iterator`, `Options`, `SyncPolicy` và bốn lỗi.
+
+**Phase 7 — Nén tiền tố trong block**
+- Mỗi entry chỉ lưu phần key khác với key liền trước.
+
+*Đã chốt khi làm nén tiền tố:*
+- Entry: `kind | seq | shared | unshared | key sau phần chung | độ dài value | value`. Cứ 16 entry (`restartInterval`) có một entry "restart" lưu nguyên key (`shared = 0`).
+- Cuối block là danh sách offset của các restart (uint32 mỗi cái), số restart (uint32), rồi CRC. Tìm key: tìm nhị phân trên các restart, rồi quét tuyến tính từ restart đó. Danh sách restart cũng không được tin: phải bắt đầu ở 0, tăng ngặt, nằm trong phần entry, và rỗng khi và chỉ khi block không có entry.
+- Filter block không phải danh sách entry nên vẫn chỉ có CRC.
+- Magic đổi từ `...0001` sang `...0002`. Table version 1 bị từ chối bằng `ErrCorrupt`, **không đọc được nữa**, vì block cũ có CRC đúng nên nếu giải mã bằng bộ mới sẽ ra dữ liệu sai một cách âm thầm. Dữ liệu cũ phải ghi lại.
+- Key mà iterator trả về vẫn hợp lệ sau `Next` (người gọi như merge iterator và compaction giữ key mà không copy). Key phải dựng lại từ phần chung nên được ghi vào một vùng nhớ mới cho mỗi block và không bao giờ bị ghi đè.
+- Không nén Snappy, vì giá trị của benchmark là byte ngẫu nhiên, không nén được.
