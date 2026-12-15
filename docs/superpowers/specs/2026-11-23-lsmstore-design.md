@@ -153,7 +153,7 @@ Các quyết định này do Claude đề xuất, anh đã duyệt tổng thể 
 - Record MANIFEST: `length | crc(length) | crc(payload) | payload`. Chỉ tha record cuối bị ghi dở; hỏng chỗ khác thì `Open` báo lỗi và không xóa gì.
 - Mỗi lần `Open` ghi lại MANIFEST thành một snapshot (file tạm, fsync, rename).
 - Log có số nhỏ hơn `LogNum` là đã flush. File `.sst` không có trong MANIFEST bị xóa khi `Open`.
-- Thư mục chưa có MANIFEST: nhận mọi `.sst` vào level 0. **Phase 5 phải xem lại:** khi đã có compaction, mất MANIFEST rồi nhận hết file có thể làm sống lại key đã xóa.
+- Thư mục chưa có MANIFEST: nhận mọi `.sst` vào level 0. *(Phase 5 đã đổi: chỉ nhận table còn log cùng số, xem bên dưới.)*
 - LOCK dùng `flock`, chỉ hỗ trợ Unix.
 
 **Phase 4 — Merging iterator và range scan**
@@ -169,6 +169,14 @@ Các quyết định này do Claude đề xuất, anh đã duyệt tổng thể 
 - Tham số mặc định kiểu LevelDB: 7 level, trigger L0 = 4 file, L1 = 10MB, mỗi level nhân 10, file đích khoảng 2MB.
 - Một goroutine compaction nền, có back-pressure khi L0 quá nhiều file.
 - Bloom filter 10 bit/key, ghi vào filter block đã chừa chỗ ở phase 2.
+
+*Đã chốt khi làm compaction:*
+- L0 compact khi đủ 4 file và lấy cả 4; level khác lấy một file mỗi lần, vòng tròn theo key. Đủ 12 file ở L0 thì writer đợi.
+- Chỉ giữ version mới nhất của mỗi key. Iterator đang mở đọc bộ file cũ, được giữ mở bằng đếm tham chiếu; file được xóa ngay (dựa vào Unix).
+- Tombstone chỉ bỏ khi không level sâu hơn nào có khoảng key chứa nó.
+- Ghi MANIFEST lỗi thì giữ cả file cũ lẫn file mới; lần `Open` sau dọn file thừa.
+- Đọc lỗi khi compact: giữ đầu vào, DB ngừng nhận ghi.
+- Mất MANIFEST thì `Open` báo lỗi. Table chỉ được nhận khi log cùng số còn đó (`Open` đầu tiên bị ngắt). **Thư mục kiểu Phase 2 không còn mở được.**
 
 *Đã chốt khi làm bloom filter:*
 - Hash FNV-1a 64 bit, trộn bằng finalizer của MurmurHash3, double hashing, 7 lần thử, `max(64, 10*n)` bit. Hash và cách xếp bit là định dạng trên đĩa, không được đổi.
