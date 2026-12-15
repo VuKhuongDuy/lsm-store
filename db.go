@@ -81,11 +81,10 @@ type Options struct {
 }
 
 // DB is an embedded key-value store. It is safe for concurrent use.
-//
-// Everything below is protected by mu. The flush and compaction goroutines
-// release mu while they write tables, so the slow disk work never blocks
-// readers or writers.
 type DB struct {
+	// Everything below is protected by mu. The flush and compaction goroutines
+	// release mu while they write tables, so the slow disk work never blocks
+	// readers or writers.
 	mu   sync.RWMutex
 	cond *sync.Cond // on mu: signals a change of imm, the tables, err or closed
 	dir  string
