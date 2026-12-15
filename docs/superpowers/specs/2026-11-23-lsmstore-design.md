@@ -159,6 +159,12 @@ Các quyết định này do Claude đề xuất, anh đã duyệt tổng thể 
 **Phase 4 — Merging iterator và range scan**
 - Merging iterator bằng heap; snapshot theo sequence number, giữ trong suốt vòng đời iterator.
 
+*Đã chốt khi làm Phase 4:*
+- `NewIterator(start, end)` quét `[start, end)`, `nil` là không chặn. `Key`/`Value` là bản copy.
+- Mỗi lần `Next` giữ read lock của DB, giữa hai lần thì không giữ khóa nào.
+- Đọc một nguồn bị lỗi thì dừng cả lần quét và báo lỗi, không bỏ qua nguồn đó.
+- **Phase 5 phải xem lại:** compaction không được bỏ version mà một snapshot đang mở còn thấy, và không được đóng hay xóa table mà iterator đang đọc.
+
 **Phase 5 — Compaction và bloom filter**
 - Tham số mặc định kiểu LevelDB: 7 level, trigger L0 = 4 file, L1 = 10MB, mỗi level nhân 10, file đích khoảng 2MB.
 - Một goroutine compaction nền, có back-pressure khi L0 quá nhiều file.
