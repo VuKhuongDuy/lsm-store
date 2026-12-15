@@ -157,3 +157,19 @@ func FuzzOpen(f *testing.F) {
 		}
 	})
 }
+
+// FuzzParseFilter: any bytes either fail with ErrCorrupt or are safe to query.
+func FuzzParseFilter(f *testing.F) {
+	f.Add(buildFilter([]uint64{keyHash([]byte("a"))}), []byte("a"))
+	f.Add([]byte{0, 30}, []byte{})
+	f.Fuzz(func(t *testing.T, contents, key []byte) {
+		filter, err := parseFilter(contents)
+		if err != nil {
+			if !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("parseFilter error = %v, want ErrCorrupt", err)
+			}
+			return
+		}
+		filter.mayContain(key)
+	})
+}

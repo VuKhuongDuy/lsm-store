@@ -365,8 +365,10 @@ func TestFooter(t *testing.T) {
 	if got := indexOffset + indexSize; got != uint64(len(raw)-testFooterSize) {
 		t.Errorf("index ends at %d, want it to end where the footer starts (%d)", got, len(raw)-testFooterSize)
 	}
-	if field(2) != 0 || field(3) != 0 {
-		t.Errorf("filter handle = (%d, %d), want (0, 0) until bloom filters exist", field(2), field(3))
+	filterOffset, filterSize := field(2), field(3)
+	if filterSize == 0 || filterOffset+filterSize != indexOffset {
+		t.Errorf("filter handle = (%d, %d), want a block ending where the index starts (%d)",
+			filterOffset, filterSize, indexOffset)
 	}
 	if field(4) != 42 {
 		t.Errorf("maxSeq field = %d, want 42", field(4))

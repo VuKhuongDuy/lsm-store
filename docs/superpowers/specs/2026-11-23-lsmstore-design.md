@@ -170,5 +170,10 @@ Các quyết định này do Claude đề xuất, anh đã duyệt tổng thể 
 - Một goroutine compaction nền, có back-pressure khi L0 quá nhiều file.
 - Bloom filter 10 bit/key, ghi vào filter block đã chừa chỗ ở phase 2.
 
+*Đã chốt khi làm bloom filter:*
+- Hash FNV-1a 64 bit, trộn bằng finalizer của MurmurHash3, double hashing, 7 lần thử, `max(64, 10*n)` bit. Hash và cách xếp bit là định dạng trên đĩa, không được đổi.
+- Filter block nằm trước index block. Table không có filter vẫn đọc được.
+- Filter hỏng thì `Open` báo lỗi, không âm thầm bỏ qua.
+
 **Phase 6 — Benchmark và README**
 - Benchmark nằm ở `cmd/lsmbench`; README giải thích kiến trúc và có số liệu thật.

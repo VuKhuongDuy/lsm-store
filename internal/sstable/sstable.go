@@ -1,16 +1,18 @@
 // A table file is a sequence of blocks followed by a fixed-size footer:
 //
-//	data block | data block | ... | index block | footer
+//	data block | data block | ... | filter block | index block | footer
 //
 // The index block uses the same block format as the data blocks. It has one
 // entry per data block: its key and seq are those of the LAST entry in that
 // block, and its value is the block's handle (offset uvarint | size uvarint,
 // where size includes the block's checksum).
 //
+// The filter block is a bloom filter over the user keys; see bloom.go.
+//
 // The footer is 52 bytes, little-endian:
 //
 //	index offset  (8) | index size  (8)
-//	filter offset (8) | filter size (8)   zero until bloom filters exist
+//	filter offset (8) | filter size (8)   both zero if there is no filter
 //	max seq       (8) | magic       (8)
 //	crc32         (4)                     over the 48 bytes before it
 
@@ -89,7 +91,8 @@ type Writer struct {
 
 	data   blockBuilder // the data block being filled
 	index  blockBuilder
-	offset uint64 // bytes written so far
+	offset uint64   // bytes written so far
+	hashes []uint64 // one per distinct user key, for the bloom filter
 
 	lastKey []byte // a private copy: the caller may reuse its buffer
 	lastSeq uint64
@@ -121,6 +124,11 @@ func (w *Writer) Add(key []byte, seq uint64, kind ikey.Kind, value []byte) error
 		return ErrOutOfOrder
 	}
 
+	// Versions of one key are adjacent, so comparing with the previous key is
+	// enough to count each key once. This must happen before lastKey changes.
+	if w.count == 0 || !bytes.Equal(w.lastKey, key) {
+		w.hashes = append(w.hashes, keyHash(key))
+	}
 	w.data.add(key, seq, kind, value)
 	w.lastKey = append(w.lastKey[:0], key...)
 	w.lastSeq = seq
@@ -168,8 +176,8 @@ func (w *Writer) write(p []byte) error {
 	return nil
 }
 
-// Finish writes the remaining data, the index and the footer, then syncs and
-// closes the file. If it fails, call Abort to remove the partial file.
+// Finish writes the remaining data, the filter, the index and the footer, then
+// syncs and closes the file. If it fails, call Abort to remove the partial file.
 func (w *Writer) Finish() error {
 	if w.done {
 		return errWriterDone
@@ -184,11 +192,15 @@ func (w *Writer) Finish() error {
 	if err := w.flushDataBlock(); err != nil {
 		return err
 	}
+	filter, err := w.writeBlock(&blockBuilder{buf: buildFilter(w.hashes)})
+	if err != nil {
+		return err
+	}
 	index, err := w.writeBlock(&w.index)
 	if err != nil {
 		return err
 	}
-	if err := w.write(encodeFooter(index, w.maxSeq)); err != nil {
+	if err := w.write(encodeFooter(index, filter, w.maxSeq)); err != nil {
 		return err
 	}
 
@@ -221,24 +233,26 @@ func (w *Writer) Abort() {
 	_ = os.Remove(w.path)
 }
 
-func encodeFooter(index handle, maxSeq uint64) []byte {
+func encodeFooter(index, filter handle, maxSeq uint64) []byte {
 	f := make([]byte, 0, footerSize)
-	for _, v := range []uint64{index.offset, index.size, 0, 0, maxSeq, magic} {
+	for _, v := range []uint64{index.offset, index.size, filter.offset, filter.size, maxSeq, magic} {
 		f = binary.LittleEndian.AppendUint64(f, v)
 	}
 	return binary.LittleEndian.AppendUint32(f, crc32.Checksum(f, crcTable))
 }
 
-func decodeFooter(f []byte) (index handle, maxSeq uint64, err error) {
+func decodeFooter(f []byte) (index, filter handle, maxSeq uint64, err error) {
 	body := f[:footerSize-checksumSize]
 	if crc32.Checksum(body, crcTable) != binary.LittleEndian.Uint32(f[len(body):]) {
-		return handle{}, 0, ErrCorrupt
+		return handle{}, handle{}, 0, ErrCorrupt
 	}
 	field := func(i int) uint64 { return binary.LittleEndian.Uint64(body[8*i:]) }
 	if field(5) != magic {
-		return handle{}, 0, ErrCorrupt
+		return handle{}, handle{}, 0, ErrCorrupt
 	}
-	return handle{offset: field(0), size: field(1)}, field(4), nil
+	index = handle{offset: field(0), size: field(1)}
+	filter = handle{offset: field(2), size: field(3)}
+	return index, filter, field(4), nil
 }
 
 // indexEntry describes one data block.
@@ -252,10 +266,11 @@ type indexEntry struct {
 type Reader struct {
 	f      *os.File
 	index  []indexEntry // kept in memory for the lifetime of the Reader
+	filter bloomFilter  // likewise; nil if the table has none
 	maxSeq uint64
 }
 
-// Open reads the footer and index of the table at path. Data blocks are read
+// Open reads the footer, index and filter of the table at path. Data blocks are read
 // and verified later, when Get needs them.
 func Open(path string) (*Reader, error) {
 	f, err := os.Open(path)
@@ -284,7 +299,7 @@ func (r *Reader) load() error {
 	if err := r.readAt(footer, footerStart); err != nil {
 		return err
 	}
-	indexHandle, maxSeq, err := decodeFooter(footer)
+	indexHandle, filterHandle, maxSeq, err := decodeFooter(footer)
 	if err != nil {
 		return err
 	}
@@ -314,7 +329,24 @@ func (r *Reader) load() error {
 		r.index = append(r.index, indexEntry{lastKey: e.key, lastSeq: e.seq, block: h})
 	}
 	r.maxSeq = maxSeq
-	return nil
+	return r.loadFilter(filterHandle, indexHandle.offset)
+}
+
+// loadFilter reads the filter block, which must lie before the index.
+func (r *Reader) loadFilter(h handle, indexOffset uint64) error {
+	if h.size == 0 {
+		return nil // written before tables had filters
+	}
+	// Validate before readBlock allocates a buffer of the declared size.
+	if !h.fitsIn(indexOffset) {
+		return ErrCorrupt
+	}
+	blk, err := r.readBlock(h)
+	if err != nil {
+		return err
+	}
+	r.filter, err = parseFilter(blk.data)
+	return err
 }
 
 // readAt fills p from the given offset. It uses pread, so concurrent calls do
@@ -341,6 +373,10 @@ func (r *Reader) readBlock(h handle) (block, error) {
 // deleted, and older tables must not be consulted. value is the caller's own
 // copy.
 func (r *Reader) Get(key []byte, snapshotSeq uint64) (value []byte, kind ikey.Kind, ok bool, err error) {
+	if !r.filter.mayContain(key) {
+		return nil, 0, false, nil // certainly absent: no need to touch the disk
+	}
+
 	// The first block whose last entry is not less than the target is the only
 	// one that can contain the first entry not less than the target.
 	i := sort.Search(len(r.index), func(i int) bool {
