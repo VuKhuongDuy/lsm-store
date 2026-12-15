@@ -133,6 +133,13 @@ func FuzzOpen(f *testing.F) {
 				}
 			}
 		}
+
+		it := r.NewIterator()
+		for it.Seek(key, ^uint64(0)); it.Valid(); it.Next() {
+		}
+		if err := it.Err(); err != nil && !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("iteration error = %v, want nil or ErrCorrupt", err)
+		}
 	}
 
 	f.Fuzz(func(t *testing.T, data, key []byte) {
